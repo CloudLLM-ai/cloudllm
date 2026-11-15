@@ -1012,3 +1012,85 @@ async fn test_idle_get_stream_sends_keepalive_comments() {
     let frame = next_chunk(&mut body).await;
     assert!(frame.starts_with("event: test_ping\n"), "{frame:?}");
 }
+
+/// Authorizer whose verdict the test flips, standing in for a server whose
+/// token store revokes a token while a stream is open.
+struct SwitchableAuthorizer(Arc<std::sync::atomic::AtomicBool>);
+
+impl mcp::http::BearerTokenAuthorizer for SwitchableAuthorizer {
+    fn authorize_bearer_token(&self, token: &str, _context: &mcp::http::BearerAuthContext) -> bool {
+        token == "live-token" && self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Collects the events the router reports.
+#[derive(Default)]
+struct RecordingHandler(std::sync::Mutex<Vec<McpEvent>>);
+
+#[async_trait::async_trait]
+impl McpEventHandler for RecordingHandler {
+    async fn on_mcp_event(&self, event: &McpEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+/// A `GET` event stream opened with a token that is later revoked is closed
+/// at the next access re-check, and the closure is reported as a rejected
+/// request. Before the fix the stream stayed open (kept alive by keepalives)
+/// for as long as the connection lasted.
+#[tokio::test(start_paused = true)]
+async fn test_get_stream_closes_after_its_token_is_revoked() {
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let events = Arc::new(RecordingHandler::default());
+    let broadcaster = SseBroadcaster::new(16);
+    let config = StreamableHttpConfig::new("test-server", "0.1.0")
+        .with_sse_keepalive(Some(Duration::from_secs(1)))
+        .with_sse_reauthorize(Some(Duration::from_secs(5)));
+    let router = streamable_http_router_with_sse(
+        &HttpServerConfig {
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            bearer_token: None,
+            bearer_authorizer: Some(Arc::new(SwitchableAuthorizer(Arc::clone(&allowed)))),
+            ip_filter: IpFilter::new(),
+            event_handler: Some(events.clone()),
+        },
+        &config,
+        Arc::new(EchoProtocol),
+        Some(broadcaster.clone()),
+    );
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("accept", "text/event-stream")
+        .header("authorization", "Bearer live-token")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(client_addr()));
+    let response = router.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+
+    // Still authorized: keepalives flow past the 5 s check.
+    let start = tokio::time::Instant::now();
+    for _ in 0..6 {
+        assert_eq!(
+            next_chunk(&mut body).await,
+            mcp::streamable_http::SSE_KEEPALIVE_FRAME
+        );
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
+
+    allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut after_revoke = Vec::new();
+    while let Some(chunk) = body.next().await {
+        after_revoke.push(String::from_utf8(chunk.unwrap().to_vec()).unwrap());
+    }
+    // Keepalives at 7, 8 and 9 s, then the 10 s check ends the stream.
+    assert_eq!(after_revoke.len(), 3, "{after_revoke:?}");
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    let rejected = events.0.lock().unwrap().iter().any(|event| {
+        matches!(event, McpEvent::RequestRejected { reason, .. }
+            if reason == mcp::streamable_http::SSE_ACCESS_REVOKED_REASON)
+    });
+    assert!(rejected, "the closure is reported as a rejected request");
+}

@@ -71,6 +71,21 @@ pub struct StreamableHttpConfig {
     /// Spec-compliant SSE parsers ignore comment lines. `None` disables it.
     /// Default [`DEFAULT_SSE_KEEPALIVE`] (15 s).
     pub sse_keepalive: Option<std::time::Duration>,
+    /// How often an open `GET` event stream re-runs the access check it
+    /// passed when it opened: the IP filter, then the static bearer token
+    /// or the [`BearerTokenAuthorizer`]. When the check fails (the token
+    /// was revoked or rescoped, enforcement was switched on, the client's
+    /// address is no longer allowed), the server reports a
+    /// [`McpEvent::RequestRejected`] with reason
+    /// [`SSE_ACCESS_REVOKED_REASON`] and ends the stream. Without it a
+    /// stream outlives its credentials for as long as the connection does,
+    /// which with keepalives is indefinitely.
+    ///
+    /// Events broadcast between two checks are still delivered, so a
+    /// revoked subscriber can see at most one interval of events after
+    /// revocation. `None` disables the re-check (the stream is authorized
+    /// once, at open). Default [`DEFAULT_SSE_REAUTHORIZE`] (15 s).
+    pub sse_reauthorize: Option<std::time::Duration>,
 }
 
 /// Default for [`StreamableHttpConfig::sse_keepalive`]: well under the 30-60 s
@@ -79,6 +94,15 @@ pub const DEFAULT_SSE_KEEPALIVE: std::time::Duration = std::time::Duration::from
 
 /// The SSE comment line sent on an idle `GET` stream.
 pub const SSE_KEEPALIVE_FRAME: &str = ": keepalive\n\n";
+
+/// Default for [`StreamableHttpConfig::sse_reauthorize`]: a revoked token
+/// loses its event stream within 15 s. Each check is one authorizer call per
+/// open stream, so the cost is negligible next to the keepalive traffic.
+pub const DEFAULT_SSE_REAUTHORIZE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// [`McpEvent::RequestRejected`] reason reported when an open `GET` event
+/// stream fails its periodic access re-check and is closed.
+pub const SSE_ACCESS_REVOKED_REASON: &str = "Event stream closed: access revoked";
 
 impl StreamableHttpConfig {
     /// Build a streamable HTTP config with sane defaults.
@@ -93,7 +117,28 @@ impl StreamableHttpConfig {
             skip_origin_validation: false,
             allowed_hosts: Vec::new(),
             sse_keepalive: Some(DEFAULT_SSE_KEEPALIVE),
+            sse_reauthorize: Some(DEFAULT_SSE_REAUTHORIZE),
         }
+    }
+
+    /// Set how often an open `GET` event stream re-checks its access (see
+    /// [`sse_reauthorize`](Self::sse_reauthorize)); `None` authorizes the
+    /// stream only when it opens. A zero duration is treated as `None`.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use mcp::streamable_http::{StreamableHttpConfig, DEFAULT_SSE_REAUTHORIZE};
+    ///
+    /// let config = StreamableHttpConfig::new("mentisdb", "0.1.0");
+    /// assert_eq!(config.sse_reauthorize, Some(DEFAULT_SSE_REAUTHORIZE));
+    /// let every_5s = config.clone().with_sse_reauthorize(Some(Duration::from_secs(5)));
+    /// assert_eq!(every_5s.sse_reauthorize, Some(Duration::from_secs(5)));
+    /// let once = config.with_sse_reauthorize(Some(Duration::ZERO));
+    /// assert_eq!(once.sse_reauthorize, None);
+    /// ```
+    pub fn with_sse_reauthorize(mut self, every: Option<std::time::Duration>) -> Self {
+        self.sse_reauthorize = every.filter(|d| !d.is_zero());
+        self
     }
 
     /// Set how long the `GET` event stream may stay idle before a keepalive
@@ -872,7 +917,38 @@ async fn streamable_http_get_handler(
             .into_response();
     };
 
-    let stream = sse_event_stream(broadcaster, state.transport.sse_keepalive);
+    // The re-check runs the same IP + bearer test as `check_access`, with the
+    // headers the stream opened with. Host and Origin cannot change on an open
+    // connection, so they are not re-checked.
+    let recheck = state.transport.sse_reauthorize.map(|every| {
+        let state = Arc::clone(&state);
+        let still_allowed: SseAccessCheck = Arc::new(move || {
+            let state = Arc::clone(&state);
+            let headers = headers.clone();
+            Box::pin(async move {
+                let cfg = &state.http_config;
+                let allowed = authorize(
+                    cfg,
+                    &headers,
+                    BearerAuthContext {
+                        client_addr: addr,
+                        route: state.transport.endpoint_path.clone(),
+                        action: SSE_SUBSCRIBE_ACTION.to_string(),
+                        payload: None,
+                    },
+                );
+                if !allowed {
+                    reject_event(cfg, addr, SSE_ACCESS_REVOKED_REASON).await;
+                }
+                allowed
+            })
+        });
+        SseRecheck {
+            every,
+            still_allowed,
+        }
+    });
+    let stream = sse_event_stream(broadcaster, state.transport.sse_keepalive, recheck);
 
     (
         StatusCode::OK,
@@ -887,6 +963,20 @@ async fn streamable_http_get_handler(
         .into_response()
 }
 
+/// Async access test an open event stream re-runs (see [`SseRecheck`]):
+/// resolves to `false` when the subscriber has lost access.
+pub(crate) type SseAccessCheck =
+    Arc<dyn Fn() -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Periodic access re-check for an open event stream
+/// ([`StreamableHttpConfig::sse_reauthorize`]).
+pub(crate) struct SseRecheck {
+    /// Time between checks; the first runs `every` after the stream opens.
+    pub every: std::time::Duration,
+    /// The check itself; the stream ends as soon as it resolves to `false`.
+    pub still_allowed: SseAccessCheck,
+}
+
 /// The `GET` event stream: each broadcast event as an SSE frame, a `warning`
 /// event when this subscriber lagged and missed some, and, when `keepalive`
 /// is set, an SSE comment line ([`SSE_KEEPALIVE_FRAME`]) whenever nothing has
@@ -897,10 +987,19 @@ async fn streamable_http_get_handler(
 /// The idle timer restarts after every frame, so a stream that is busy never
 /// carries a keepalive, and the first one on an idle stream comes `keepalive`
 /// after the last event (or after the stream opened).
+///
+/// When `recheck` is set, the stream re-runs its access check every
+/// `recheck.every` and ends, without a final frame, the first time the check
+/// fails. A due check wins over a pending event, so nothing is delivered
+/// after a failed check. Checks do not count as frames: they never restart
+/// the keepalive timer.
 pub(crate) fn sse_event_stream(
     broadcaster: SseBroadcaster,
     keepalive: Option<std::time::Duration>,
+    recheck: Option<SseRecheck>,
 ) -> Pin<Box<dyn Stream<Item = Result<String, std::convert::Infallible>> + Send>> {
+    use tokio::time::{sleep_until, Instant};
+
     fn frame(
         msg: Result<SseMessage, tokio_stream::wrappers::errors::BroadcastStreamRecvError>,
     ) -> String {
@@ -915,21 +1014,61 @@ pub(crate) fn sse_event_stream(
         }
     }
 
+    /// Loop state carried between frames by `unfold`.
+    struct Live {
+        events: tokio_stream::wrappers::BroadcastStream<SseMessage>,
+        idle: Option<std::time::Duration>,
+        /// When the next keepalive is due; moved forward after every frame.
+        idle_deadline: Instant,
+        recheck: Option<SseRecheck>,
+        /// When the next access check is due.
+        check_deadline: Instant,
+    }
+
     let events = tokio_stream::wrappers::BroadcastStream::new(broadcaster.subscribe());
-    let Some(idle) = keepalive.filter(|d| !d.is_zero()) else {
+    let idle = keepalive.filter(|d| !d.is_zero());
+    let recheck = recheck.filter(|r| !r.every.is_zero());
+    if idle.is_none() && recheck.is_none() {
         return Box::pin(events.map(|msg| Ok(frame(msg))));
-    };
-    Box::pin(futures::stream::unfold(
+    }
+
+    let now = Instant::now();
+    let live = Live {
         events,
-        move |mut events| async move {
-            let next = tokio::select! {
-                msg = events.next() => msg.map(frame),
-                () = tokio::time::sleep(idle) => Some(SSE_KEEPALIVE_FRAME.to_string()),
-            };
-            // `None` only when the broadcaster is gone: end the stream.
-            next.map(|text| (Ok(text), events))
+        idle,
+        idle_deadline: now + idle.unwrap_or_default(),
+        check_deadline: now + recheck.as_ref().map(|r| r.every).unwrap_or_default(),
+        recheck,
+    };
+    // Fused, so polling again after a revocation ended it yields `None`
+    // instead of panicking inside `unfold`.
+    Box::pin(futures::StreamExt::fuse(futures::stream::unfold(
+        live,
+        |mut live| async move {
+            loop {
+                let text = tokio::select! {
+                    biased;
+                    () = sleep_until(live.check_deadline), if live.recheck.is_some() => {
+                        let recheck = live.recheck.as_ref()?;
+                        if !(recheck.still_allowed)().await {
+                            return None;
+                        }
+                        live.check_deadline = Instant::now() + recheck.every;
+                        continue;
+                    }
+                    // `None` only when the broadcaster is gone: end the stream.
+                    msg = live.events.next() => frame(msg?),
+                    () = sleep_until(live.idle_deadline), if live.idle.is_some() => {
+                        SSE_KEEPALIVE_FRAME.to_string()
+                    }
+                };
+                if let Some(idle) = live.idle {
+                    live.idle_deadline = Instant::now() + idle;
+                }
+                return Some((Ok(text), live));
+            }
         },
-    ))
+    )))
 }
 
 async fn streamable_http_delete_handler(
@@ -1320,7 +1459,7 @@ mod sse_keepalive_tests {
     #[tokio::test(start_paused = true)]
     async fn an_idle_stream_sends_a_keepalive_comment_each_interval() {
         let broadcaster = SseBroadcaster::new(16);
-        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE));
+        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE), None);
         let start = Instant::now();
         assert_eq!(
             next(&mut stream).await.as_deref(),
@@ -1341,7 +1480,7 @@ mod sse_keepalive_tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_stream_carries_no_keepalives() {
         let broadcaster = SseBroadcaster::new(16);
-        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE));
+        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE), None);
         let sender = broadcaster.clone();
         tokio::spawn(async move {
             for i in 0..4 {
@@ -1366,7 +1505,7 @@ mod sse_keepalive_tests {
     async fn keepalive_off_leaves_an_idle_stream_silent() {
         let broadcaster = SseBroadcaster::new(16);
         for off in [None, Some(Duration::ZERO)] {
-            let mut stream = sse_event_stream(broadcaster.clone(), off);
+            let mut stream = sse_event_stream(broadcaster.clone(), off, None);
             let waited = tokio::time::timeout(Duration::from_secs(3600), next(&mut stream)).await;
             assert!(
                 waited.is_err(),
@@ -1380,7 +1519,7 @@ mod sse_keepalive_tests {
     #[tokio::test(start_paused = true)]
     async fn a_lagging_subscriber_still_gets_the_warning() {
         let broadcaster = SseBroadcaster::new(2);
-        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE));
+        let mut stream = sse_event_stream(broadcaster.clone(), Some(IDLE), None);
         for i in 0..5 {
             broadcaster.send(SseMessage::data(json!({ "i": i })));
         }
@@ -1404,5 +1543,148 @@ mod sse_keepalive_tests {
             None
         );
         assert_eq!(config.with_sse_keepalive(None).sse_keepalive, None);
+    }
+}
+
+#[cfg(test)]
+mod sse_reauthorize_tests {
+    //! The `GET` event stream's periodic access re-check
+    //! ([`StreamableHttpConfig::sse_reauthorize`]), on a paused clock so the
+    //! timings asserted are exact.
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const EVERY: Duration = Duration::from_secs(10);
+
+    type TestStream = Pin<Box<dyn Stream<Item = Result<String, std::convert::Infallible>> + Send>>;
+
+    /// A re-check driven by `allowed`, counting how often it runs.
+    fn recheck(allowed: &Arc<AtomicBool>, calls: &Arc<AtomicUsize>) -> SseRecheck {
+        let (allowed, calls) = (Arc::clone(allowed), Arc::clone(calls));
+        SseRecheck {
+            every: EVERY,
+            still_allowed: Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let allowed = allowed.load(Ordering::SeqCst);
+                Box::pin(async move { allowed })
+            }),
+        }
+    }
+
+    async fn next(stream: &mut TestStream) -> Option<String> {
+        stream.next().await.map(|item| match item {
+            Ok(text) => text,
+            Err(never) => match never {},
+        })
+    }
+
+    /// Revoking access ends the stream at the next check, not before and
+    /// not later, and the stream sends nothing more. The subscriber is kept
+    /// polling (as hyper does with a response body) by a task that records
+    /// when the stream ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_revoked_subscriber_loses_the_stream_at_the_next_check() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broadcaster = SseBroadcaster::new(16);
+        let mut stream =
+            sse_event_stream(broadcaster.clone(), None, Some(recheck(&allowed, &calls)));
+        let start = Instant::now();
+
+        broadcaster.send(SseMessage::data(json!({"n": 1})));
+        assert!(next(&mut stream)
+            .await
+            .is_some_and(|f| f.contains("\"n\":1")));
+
+        let reader = tokio::spawn(async move {
+            let rest = next(&mut stream).await;
+            (rest, Instant::now(), next(&mut stream).await)
+        });
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        allowed.store(false, Ordering::SeqCst);
+        let (rest, ended_at, after) = reader.await.unwrap();
+        assert_eq!(rest, None);
+        // Checks ran at 10 s and 20 s (allowed) and at 30 s (refused).
+        assert_eq!(ended_at - start, 3 * EVERY);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(after, None, "an ended stream stays ended");
+    }
+
+    /// A check that is due wins over an event waiting at the same moment, so
+    /// nothing is delivered once access is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_check_runs_before_a_pending_event() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broadcaster = SseBroadcaster::new(16);
+        let mut stream =
+            sse_event_stream(broadcaster.clone(), None, Some(recheck(&allowed, &calls)));
+
+        tokio::time::sleep(EVERY).await;
+        allowed.store(false, Ordering::SeqCst);
+        broadcaster.send(SseMessage::data(json!({"secret": true})));
+        assert_eq!(next(&mut stream).await, None);
+    }
+
+    /// While access holds, checks are invisible: keepalives keep their exact
+    /// cadence (checks do not restart the idle timer) and the stream lives on.
+    #[tokio::test(start_paused = true)]
+    async fn passing_checks_do_not_disturb_keepalives() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broadcaster = SseBroadcaster::new(16);
+        let idle = Duration::from_secs(15);
+        let mut stream = sse_event_stream(
+            broadcaster.clone(),
+            Some(idle),
+            Some(recheck(&allowed, &calls)),
+        );
+        let start = Instant::now();
+        for n in 1..=4u32 {
+            assert_eq!(
+                next(&mut stream).await.as_deref(),
+                Some(SSE_KEEPALIVE_FRAME)
+            );
+            assert_eq!(start.elapsed(), n * idle);
+        }
+        // 60 s elapsed: checks at 10, 20, ..., 60 s.
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    /// With keepalives on, a revoked stream still ends at its check rather
+    /// than at the next keepalive.
+    #[tokio::test(start_paused = true)]
+    async fn revocation_ends_a_keepalive_stream_at_the_check() {
+        let allowed = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broadcaster = SseBroadcaster::new(16);
+        let mut stream = sse_event_stream(
+            broadcaster.clone(),
+            Some(Duration::from_secs(15)),
+            Some(recheck(&allowed, &calls)),
+        );
+        let start = Instant::now();
+        assert_eq!(next(&mut stream).await, None);
+        assert_eq!(start.elapsed(), EVERY);
+    }
+
+    /// The default config re-checks every 15 s; zero or `None` turns it off.
+    #[test]
+    fn the_config_defaults_to_fifteen_seconds() {
+        let config = StreamableHttpConfig::new("mentisdb", "0.1.0");
+        assert_eq!(config.sse_reauthorize, Some(DEFAULT_SSE_REAUTHORIZE));
+        assert_eq!(DEFAULT_SSE_REAUTHORIZE, Duration::from_secs(15));
+        assert_eq!(
+            config.clone().with_sse_reauthorize(None).sse_reauthorize,
+            None
+        );
+        assert_eq!(
+            config
+                .with_sse_reauthorize(Some(Duration::ZERO))
+                .sse_reauthorize,
+            None
+        );
     }
 }
