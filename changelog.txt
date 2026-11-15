@@ -1,3 +1,17 @@
+0.16.3 NOV/15/2026
+  Release: cloudllm 0.16.3 and cloudllm_mcp 0.4.2 (no breaking changes).
+  cloudllm 0.16.3 only raises its cloudllm_mcp requirement to 0.4.2.
+  - fix(cloudllm_mcp, security): the streamable-HTTP `GET` event stream
+    re-checks its access every 15 s (`StreamableHttpConfig::sse_reauthorize`,
+    `DEFAULT_SSE_REAUTHORIZE`, `with_sse_reauthorize`). It was authorized
+    once, at open, so a stream opened with a token that was later revoked or
+    rescoped kept receiving events for as long as the connection lasted,
+    and the 0.4.1 keepalive made that indefinite. On the first failed check
+    the server reports `McpEvent::RequestRejected` (reason
+    `SSE_ACCESS_REVOKED_REASON`) and ends the stream. A revoked subscriber
+    sees at most one interval of events after revocation. `None` restores
+    authorize-once.
+
 0.16.2 NOV/13/2026
   Release: cloudllm 0.16.2 (cloudllm_mcp unchanged at 0.4.1; no breaking changes).
   - feat(image generation): `ImageGenerationProvider::OpenRouter` ("openrouter"),
