@@ -32,6 +32,12 @@ prefix, the state machine that loses a message after
 exposes an API that outside callers drive in arbitrary order, gets fuzz
 targets. Every finding becomes an ordinary regression test.
 
+## cloudllm review checklist
+
+Feed synthetic provider streams in arbitrary byte partitions, including split UTF-8, incomplete JSON tool arguments and duplicate completion frames. Compare the resulting tool calls with a single-buffer decode. Use a recording tool stub and require no invocation for incomplete arguments. Preserve the chunk schedule with minimized failures.
+
+Record the smallest failing fixture, the command run, the observed result and any platform or feature left untested.
+
 ## Non-negotiables
 
 1. **Fuzz every trust boundary.** A function that takes bytes, strings, or
