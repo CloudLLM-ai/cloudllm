@@ -80,6 +80,9 @@ pub enum ImageGenerationProvider {
     /// [`new_image_generation_client_with_model`]; the plain factory uses
     /// [`clients::openrouter::OPENROUTER_DEFAULT_IMAGE_MODEL`].
     OpenRouter,
+
+    /// fal.ai hosted models (default `fal-ai/z-image/turbo`), billed per megapixel. Key: `FAL_KEY`.
+    Fal,
 }
 
 use std::error::Error;
@@ -116,6 +119,7 @@ impl ImageGenerationProvider {
             ImageGenerationProvider::Grok => "grok",
             ImageGenerationProvider::Gemini => "gemini",
             ImageGenerationProvider::OpenRouter => "openrouter",
+            ImageGenerationProvider::Fal => "fal",
         }
     }
 
@@ -134,6 +138,7 @@ impl ImageGenerationProvider {
             ImageGenerationProvider::Grok => "Grok Imagine",
             ImageGenerationProvider::Gemini => "Google Gemini",
             ImageGenerationProvider::OpenRouter => "OpenRouter",
+            ImageGenerationProvider::Fal => "fal.ai",
         }
     }
 }
@@ -176,8 +181,9 @@ impl FromStr for ImageGenerationProvider {
             "grok" => Ok(ImageGenerationProvider::Grok),
             "gemini" => Ok(ImageGenerationProvider::Gemini),
             "openrouter" => Ok(ImageGenerationProvider::OpenRouter),
+            "fal" => Ok(ImageGenerationProvider::Fal),
             _ => Err(ImageGenerationProviderError(format!(
-                "Unknown image generation provider '{}'. Supported providers: openai, grok, gemini, openrouter",
+                "Unknown image generation provider '{}'. Supported providers: openai, grok, gemini, openrouter, fal",
                 s
             ))),
         }
@@ -263,6 +269,11 @@ pub fn new_image_generation_client(
             api_key,
             clients::openrouter::OPENROUTER_DEFAULT_IMAGE_MODEL,
         ),
+        ImageGenerationProvider::Fal => new_image_generation_client_with_model(
+            provider,
+            api_key,
+            clients::fal::FAL_DEFAULT_IMAGE_MODEL,
+        ),
     }
 }
 
@@ -299,6 +310,15 @@ pub fn new_image_generation_client_with_model(
             Ok(Arc::new(
                 clients::openrouter::OpenRouterClient::new_with_model_str(api_key, model),
             ))
+        }
+        ImageGenerationProvider::Fal => {
+            let model = model.trim();
+            if model.is_empty() {
+                return Err("fal.ai image generation needs a model id".to_string());
+            }
+            Ok(Arc::new(clients::fal::FalClient::new_with_model_str(
+                api_key, model,
+            )))
         }
         _ => new_image_generation_client(provider, api_key),
     }

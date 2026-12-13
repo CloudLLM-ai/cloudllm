@@ -1,3 +1,12 @@
+0.16.4 DEC/13/2026
+  - feat: fal.ai image provider (`ImageGenerationProvider::Fal`, `clients::fal::FalClient`,
+    provider string "fal"). Calls a model's synchronous endpoint (`https://fal.run/<model id>`,
+    `Authorization: Key <FAL_KEY>`); default model `fal-ai/z-image/turbo`, any fal
+    text-to-image endpoint id via `new_image_generation_client_with_model`. Maps the aspect
+    ratio to fal's `image_size`, honors `num_images` (4 per request) and `response_format`
+    ("b64_json" uses `sync_mode`), and reports a safety-checker black frame as an error.
+    Offline tests plus a live test that needs FAL_KEY (`tests/fal_image_tests.rs`).
+
 0.16.3 NOV/15/2026
   Release: cloudllm 0.16.3 and cloudllm_mcp 0.4.2 (no breaking changes).
   cloudllm 0.16.3 only raises its cloudllm_mcp requirement to 0.4.2.

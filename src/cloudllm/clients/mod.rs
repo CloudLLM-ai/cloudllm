@@ -7,6 +7,7 @@ pub mod common;
 pub mod sse_stream;
 
 pub mod claude;
+pub mod fal;
 pub mod gemini;
 pub mod github_copilot;
 pub mod grok;
