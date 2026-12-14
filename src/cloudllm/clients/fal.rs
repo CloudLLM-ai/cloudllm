@@ -3,19 +3,16 @@
 //!
 //! fal.ai is a hosted inference service that bills per generated image (per megapixel). This
 //! client calls a model's **synchronous** endpoint, `POST https://fal.run/<model id>`, with
-//! `Authorization: Key <FAL_KEY>`. The default model is `fal-ai/z-image/turbo` (6B, 8 steps,
-//! about USD 0.005 per megapixel in December 2026); any fal text-to-image model that takes
+//! `Authorization: Key <FAL_KEY>`. The default model is `fal-ai/flux-2/klein/4b`.
+//! Any fal text-to-image model that takes
 //! `prompt`, `image_size`, `num_images` and `output_format` and answers with
 //! `images[].url` works by passing its id to
 //! [`new_image_generation_client_with_model`](crate::cloudllm::new_image_generation_client_with_model).
 //!
 //! Get a key at <https://fal.ai/dashboard/keys>.
-//!
-//! The request/response contract is from fal's `z-image/turbo` API page. Not verified
-//! against the live service: the exact ids and schemas of other models.
 
 use crate::clients::common::{
-    get_long_running_http_client, read_body_text, MAX_RESPONSE_BODY_BYTES,
+    get_long_running_http_client, read_body_text, BodyReadError, MAX_RESPONSE_BODY_BYTES,
 };
 use crate::cloudllm::image_generation::{
     ImageData, ImageGenerationClient, ImageGenerationOptions, ImageGenerationResponse,
@@ -24,7 +21,7 @@ use async_trait::async_trait;
 use std::error::Error;
 
 /// Model used when the factory is given none.
-pub const FAL_DEFAULT_IMAGE_MODEL: &str = "fal-ai/z-image/turbo";
+pub const FAL_DEFAULT_IMAGE_MODEL: &str = "fal-ai/flux-2/klein/4b";
 
 /// Base URL of fal's synchronous endpoints.
 pub const FAL_DEFAULT_BASE_URL: &str = "https://fal.run";
@@ -33,21 +30,47 @@ pub const FAL_DEFAULT_BASE_URL: &str = "https://fal.run";
 const FAL_MAX_IMAGES_PER_REQUEST: u32 = 4;
 
 /// A fal.ai image client bound to one model.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FalClient {
     api_key: String,
     model: String,
     base_url: String,
 }
 
+impl std::fmt::Debug for FalClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Proxy URLs may also contain credentials.
+        f.debug_struct("FalClient")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FalClient {
-    /// A client for `model` (a fal endpoint id such as `fal-ai/z-image/turbo`).
+    /// A client for `model` (a fal endpoint id such as `fal-ai/flux-2/klein/4b`).
     pub fn new_with_model_str(api_key: &str, model: &str) -> Self {
         Self {
             api_key: api_key.to_string(),
-            model: model.trim().trim_matches('/').to_string(),
+            model: model
+                .trim_matches(|c: char| c == '/' || c.is_whitespace())
+                .to_string(),
             base_url: FAL_DEFAULT_BASE_URL.to_string(),
         }
+    }
+
+    fn error_summary(&self, message: &str) -> String {
+        // A proxy may echo its own query credentials in the response.
+        if self.base_url.contains(['?', '@']) {
+            return "<redacted>".into();
+        }
+        if self.api_key.is_empty() {
+            return message.chars().take(500).collect();
+        }
+        message
+            .replace(&self.api_key, "<key>")
+            .chars()
+            .take(500)
+            .collect()
     }
 
     /// Points the client at another base URL (a proxy or a test server).
@@ -157,6 +180,9 @@ impl ImageGenerationClient for FalClient {
         prompt: &str,
         options: ImageGenerationOptions,
     ) -> Result<ImageGenerationResponse, Box<dyn Error + Send + Sync>> {
+        if self.model.is_empty() {
+            return Err("fal.ai image generation needs a model id".into());
+        }
         let wanted = options.num_images.unwrap_or(1).clamp(1, 10);
         let b64 = options.response_format.as_deref() == Some("b64_json");
         let url = format!("{}/{}", self.base_url, self.model);
@@ -178,21 +204,23 @@ impl ImageGenerationClient for FalClient {
                 .header("Authorization", format!("Key {}", self.api_key))
                 .json(&body)
                 .send()
-                .await?;
+                .await
+                .map_err(reqwest::Error::without_url)?;
             let status = response.status();
-            let text = read_body_text(response, MAX_RESPONSE_BODY_BYTES).await?;
+            let text = read_body_text(response, MAX_RESPONSE_BODY_BYTES)
+                .await
+                .map_err(|error| match error {
+                    BodyReadError::Transport(e) => BodyReadError::Transport(e.without_url()),
+                    other => other,
+                })?;
             if !status.is_success() {
-                let summary: String = text
-                    .chars()
-                    .take(500)
-                    .collect::<String>()
-                    .replace(&self.api_key, "<key>");
+                let summary = self.error_summary(&text);
                 return Err(
                     format!("fal.ai image API error (HTTP {}): {}", status, summary).into(),
                 );
             }
             let json: serde_json::Value = serde_json::from_str(&text)?;
-            images.extend(extract_fal_images(&json)?);
+            images.extend(extract_fal_images(&json).map_err(|e| self.error_summary(&e))?);
         }
         images.truncate(wanted as usize);
         Ok(ImageGenerationResponse {

@@ -81,7 +81,7 @@ pub enum ImageGenerationProvider {
     /// [`clients::openrouter::OPENROUTER_DEFAULT_IMAGE_MODEL`].
     OpenRouter,
 
-    /// fal.ai hosted models (default `fal-ai/z-image/turbo`), billed per megapixel. Key: `FAL_KEY`.
+    /// fal.ai hosted models (default `fal-ai/flux-2/klein/4b`), billed per megapixel. Key: `FAL_KEY`.
     Fal,
 }
 
@@ -251,7 +251,7 @@ pub fn new_image_generation_client(
         ImageGenerationProvider::OpenAI => {
             let client = clients::openai::OpenAIClient::new_with_model_string(
                 api_key,
-                "gpt-4o-mini", // This is just for the text model; image uses DALL-E 3
+                "gpt-4o-mini", // Text model only. Image generation uses gpt-image-2.
             );
             Ok(Arc::new(client))
         }
@@ -281,7 +281,8 @@ pub fn new_image_generation_client(
 ///
 /// For [`ImageGenerationProvider::OpenRouter`] `model` is the OpenRouter
 /// slug of an image model (e.g. `"google/gemini-3.1-flash-lite-image"`,
-/// `"openai/gpt-5-image-mini"`). The other providers choose their image
+/// `"openai/gpt-5-image-mini"`). For [`ImageGenerationProvider::Fal`] pass a fal
+/// endpoint ID such as `fal-ai/flux-2/klein/4b`. The other providers choose their image
 /// model themselves and ignore it, exactly like
 /// [`new_image_generation_client`].
 ///
@@ -312,13 +313,11 @@ pub fn new_image_generation_client_with_model(
             ))
         }
         ImageGenerationProvider::Fal => {
-            let model = model.trim();
-            if model.is_empty() {
+            let client = clients::fal::FalClient::new_with_model_str(api_key, model);
+            if client.model_name().is_empty() {
                 return Err("fal.ai image generation needs a model id".to_string());
             }
-            Ok(Arc::new(clients::fal::FalClient::new_with_model_str(
-                api_key, model,
-            )))
+            Ok(Arc::new(client))
         }
         _ => new_image_generation_client(provider, api_key),
     }
@@ -332,7 +331,7 @@ pub fn new_image_generation_client_with_model(
 ///
 /// # Arguments
 ///
-/// * `provider` - The provider name as a string: "openai", "grok", "gemini" or "openrouter"
+/// * `provider` - The provider name as a string: "openai", "grok", "gemini", "fal" or "openrouter"
 /// * `api_key` - The API key for the provider
 ///
 /// # Returns

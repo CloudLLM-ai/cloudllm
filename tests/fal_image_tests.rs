@@ -1,6 +1,6 @@
 // fal.ai image generation (ImageGenerationProvider::Fal). Offline tests cover the request body,
 // aspect-ratio mapping, response parsing and the factory. The live test needs FAL_KEY (skipped
-// when unset) and costs about USD 0.005.
+// when unset) and incurs a generation charge.
 
 use cloudllm::clients::fal::{
     build_fal_image_body, extract_fal_images, fal_image_size, FAL_DEFAULT_IMAGE_MODEL,
@@ -84,6 +84,7 @@ fn provider_parses_and_the_factory_builds_a_client() {
     assert_eq!(ImageGenerationProvider::Fal.as_str(), "fal");
     assert_eq!(ImageGenerationProvider::Fal.display_name(), "fal.ai");
     let c = new_image_generation_client(ImageGenerationProvider::Fal, "k").unwrap();
+    assert_eq!(FAL_DEFAULT_IMAGE_MODEL, "fal-ai/flux-2/klein/4b");
     assert_eq!(c.model_name(), FAL_DEFAULT_IMAGE_MODEL);
     let c = new_image_generation_client_with_model(
         ImageGenerationProvider::Fal,
@@ -124,4 +125,40 @@ async fn live_generates_one_cover() {
         .url
         .as_deref()
         .is_some_and(|u| u.starts_with("https://")));
+}
+
+#[test]
+fn debug_omits_api_key_and_proxy_credentials() {
+    let client = cloudllm::clients::fal::FalClient::new_with_model_str(
+        "test-secret",
+        FAL_DEFAULT_IMAGE_MODEL,
+    )
+    .with_base_url("https://proxy.invalid/?key=proxy-secret");
+    let debug = format!("{client:?}");
+    assert!(debug.contains(FAL_DEFAULT_IMAGE_MODEL));
+    assert!(!debug.contains("secret"));
+    assert!(
+        new_image_generation_client_with_model(ImageGenerationProvider::Fal, "k", " /// ").is_err()
+    );
+}
+
+#[tokio::test]
+async fn direct_client_normalizes_endpoints_and_omits_proxy_url_from_errors() {
+    use cloudllm::clients::fal::FalClient;
+    use cloudllm::cloudllm::ImageGenerationClient;
+    let client = FalClient::new_with_model_str("", " / /fal-ai/x/ / ")
+        .with_base_url("bad-scheme://proxy.invalid/?key=proxy-secret");
+    assert_eq!(client.model_name(), "fal-ai/x");
+    let err = client
+        .generate_image("test", Default::default())
+        .await
+        .unwrap_err();
+    assert!(!format!("{err:?} {err}").contains("proxy-secret"));
+    let empty = FalClient::new_with_model_str("", "/ /");
+    assert!(empty
+        .generate_image("test", Default::default())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("model id"));
 }
