@@ -161,3 +161,52 @@ async fn test_default_constructor() {
     let server = UnifiedMcpServer::default();
     assert_eq!(server.tool_count().await, 0);
 }
+
+#[tokio::test]
+async fn discovery_only_advertises_metadata_from_the_registered_route() {
+    let mut server = UnifiedMcpServer::new();
+    let protocol = Arc::new(MockToolProtocol {
+        name: "visible".into(),
+    });
+    server.register_tool("visible", protocol.clone()).await;
+    server.register_tool("another", protocol).await;
+    assert_eq!(server.list_tools().await.unwrap().len(), 1);
+    server.unregister_tool("visible").await;
+    assert!(server.list_tools().await.unwrap().is_empty());
+    assert!(server.get_tool_metadata("visible").await.is_err());
+    assert!(server
+        .execute("visible", serde_json::json!({}))
+        .await
+        .is_err());
+}
+
+#[cfg(not(feature = "server"))]
+#[tokio::test]
+async fn custom_adapter_works_without_axum_feature() {
+    struct Stub;
+
+    #[async_trait]
+    impl mcp::HttpServerAdapter for Stub {
+        async fn start(
+            &self,
+            _config: mcp::HttpServerConfig,
+            _protocol: Arc<dyn ToolProtocol>,
+        ) -> Result<mcp::HttpServerInstance, Box<dyn Error + Send + Sync>> {
+            Err("custom adapter reached".into())
+        }
+    }
+
+    let missing = mcp::MCPServerBuilder::new()
+        .start_on(0)
+        .await
+        .err()
+        .unwrap();
+    assert!(missing.to_string().contains("with_adapter"));
+    let custom = mcp::MCPServerBuilder::default()
+        .with_adapter(Arc::new(Stub))
+        .start_on(0)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(custom.to_string(), "custom adapter reached");
+}

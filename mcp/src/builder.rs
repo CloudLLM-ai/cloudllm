@@ -14,7 +14,7 @@ pub struct MCPServerBuilder {
     server: UnifiedMcpServer,
     ip_filter: IpFilter,
     auth: AuthConfig,
-    adapter: Arc<dyn HttpServerAdapter>,
+    adapter: Option<Arc<dyn HttpServerAdapter>>,
     event_handler: Option<Arc<dyn McpEventHandler>>,
     guard: RequestGuard,
 }
@@ -33,16 +33,13 @@ impl MCPServerBuilder {
     }
 
     #[cfg(feature = "server")]
-    fn default_adapter() -> Arc<dyn HttpServerAdapter> {
-        Arc::new(crate::http::AxumHttpAdapter)
+    fn default_adapter() -> Option<Arc<dyn HttpServerAdapter>> {
+        Some(Arc::new(crate::http::AxumHttpAdapter))
     }
 
     #[cfg(not(feature = "server"))]
-    fn default_adapter() -> Arc<dyn HttpServerAdapter> {
-        panic!(
-            "{}",
-            "MCPServerBuilder requires the 'server' feature to be enabled."
-        )
+    fn default_adapter() -> Option<Arc<dyn HttpServerAdapter>> {
+        None
     }
 
     /// Register a custom tool protocol under a tool name.
@@ -111,7 +108,7 @@ impl MCPServerBuilder {
 
     /// Override the HTTP adapter.
     pub fn with_adapter(mut self, adapter: Arc<dyn HttpServerAdapter>) -> Self {
-        self.adapter = adapter;
+        self.adapter = Some(adapter);
         self
     }
 
@@ -144,6 +141,7 @@ impl MCPServerBuilder {
         };
 
         self.adapter
+            .ok_or("enable the 'server' feature or supply a custom HTTP adapter with with_adapter")?
             .start_with_guard(
                 HttpServerConfig {
                     addr,

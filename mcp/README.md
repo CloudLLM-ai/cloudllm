@@ -9,6 +9,13 @@ protocol primitives, an HTTP client/server runtime, and supporting utilities.
 It exists so multiple projects in this repository can share the same MCP
 foundation without creating circular dependencies.
 
+## Registering remote tools
+
+The server lists a tool only when its registered name routes requests to the
+protocol that owns it. Register each remote tool under its advertised name.
+For example, registering a client under `remote` alone no longer advertises
+every tool returned by that client. This changed in 0.4.3.
+
 ## What It Provides
 
 - tool protocol primitives:
@@ -78,7 +85,8 @@ cargo build -p cloudllm_mcp --features server
 ## Test
 
 ```bash
-cargo test -p cloudllm_mcp
+cargo test -p cloudllm_mcp --features server
+cargo test -p cloudllm_mcp --no-default-features
 ```
 
 ## Intended Use

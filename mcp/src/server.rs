@@ -197,49 +197,45 @@ impl ToolProtocol for UnifiedMcpServer {
     /// Each protocol is queried at most once even if multiple tool names
     /// are registered to the same protocol instance.
     async fn list_tools(&self) -> Result<Vec<ToolMetadata>, Box<dyn Error + Send + Sync>> {
-        let tools = self.tools.read().await;
-
-        // Deduplicate protocol instances by pointer so each protocol's list_tools()
-        // is called at most once (multiple tool names may point to the same protocol).
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let protocols: Vec<Arc<dyn ToolProtocol>> = tools
-            .values()
-            .filter(|p| seen.insert(Arc::as_ptr(*p) as *const () as usize))
-            .cloned()
-            .collect();
-
-        // Drop the read lock before making async calls
-        drop(tools);
-
-        let mut all_tools = Vec::new();
-
-        for protocol in protocols {
+        // Snapshot routes once. A protocol may expose more names than this
+        // server registered, or a name may have moved to another protocol.
+        let routes = self.tools.read().await.clone();
+        let mut seen = std::collections::HashSet::new();
+        let mut listed = std::collections::BTreeMap::new();
+        for protocol in routes.values() {
+            if !seen.insert(Arc::as_ptr(protocol) as *const () as usize) {
+                continue;
+            }
             match protocol.list_tools().await {
-                Ok(mut tool_list) => all_tools.append(&mut tool_list),
-                Err(e) => {
-                    // Log but continue - we want to return what we can
-                    log::warn!("Error listing tools from protocol: {}", e);
+                Ok(tools) => {
+                    for tool in tools {
+                        if routes
+                            .get(&tool.name)
+                            .is_some_and(|p| Arc::ptr_eq(p, protocol))
+                        {
+                            listed.entry(tool.name.clone()).or_insert(tool);
+                        }
+                    }
                 }
+                Err(e) => log::warn!("Error listing tools from protocol: {}", e),
             }
         }
-
-        Ok(all_tools)
+        Ok(listed.into_values().collect())
     }
 
-    /// Get metadata for a specific tool
-    ///
-    /// This searches across all registered protocols to find the tool.
+    /// Look up metadata on the same route used for execution.
     async fn get_tool_metadata(
         &self,
         tool_name: &str,
     ) -> Result<ToolMetadata, Box<dyn Error + Send + Sync>> {
-        let all_tools = self.list_tools().await?;
-        all_tools
-            .into_iter()
-            .find(|t| t.name == tool_name)
-            .ok_or_else(|| {
-                Box::new(ToolError::NotFound(tool_name.to_string())) as Box<dyn Error + Send + Sync>
-            })
+        let protocol = self
+            .tools
+            .read()
+            .await
+            .get(tool_name)
+            .cloned()
+            .ok_or_else(|| ToolError::NotFound(tool_name.to_string()))?;
+        protocol.get_tool_metadata(tool_name).await
     }
 
     /// Protocol identifier
@@ -247,24 +243,13 @@ impl ToolProtocol for UnifiedMcpServer {
         "unified-mcp-server"
     }
 
-    /// Initialize the server (initializes all registered protocols)
+    /// Registered protocols are shared. Their owners handle initialization.
     async fn initialize(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let _tools = self.tools.read().await;
-
-        // Note: We can't call initialize on Arc<dyn ToolProtocol> since
-        // it takes &mut self. This is a limitation of the current design.
-        // Future: Consider a separate initialization registry or use Arc<Mutex<>>.
-
         Ok(())
     }
 
-    /// Shutdown the server (shuts down all registered protocols)
+    /// Registered protocols are shared. Their owners handle shutdown.
     async fn shutdown(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let _tools = self.tools.read().await;
-
-        // Same limitation as initialize - we need Arc<Mutex<>> for protocols
-        // that need shutdown handling.
-
         Ok(())
     }
 }
