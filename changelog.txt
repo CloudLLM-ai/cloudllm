@@ -1,3 +1,31 @@
+0.17.0 DEC/13/2026
+  cloudllm 0.17.0 and cloudllm_mcp 0.4.3
+  - Migration: exhaustive matches on the OpenAI, Claude, Gemini, Grok and
+    OpenRouter Model enums need new arms. Existing IDs are unchanged.
+  - Add 31 provider mappings including GPT-6.3 Astra, Claude Fable 5.2,
+    Gemini 4, Grok 4.20 reasoning aliases and Qwen4 on OpenRouter.
+  - Bound the streaming queue, release idle connections on stream drop
+    and account for separators in multiline SSE events.
+  - Bound Copilot discovery and authentication responses and retain HTTP
+    status codes when error bodies exceed the limit.
+  - Switch the fal.ai default to fal-ai/flux-2/klein/4b. Trim surrounding
+    slashes and whitespace from endpoint IDs. Omit credentials from debug
+    output and strip proxy URLs from transport errors.
+  - MCP: share concurrent discovery, honor zero TTL, emit ToolError on
+    response decoding failures, and list only tools routed to their owner.
+    CacheExpired now fires after a refresh attempt, outside the cache lock.
+  - MCP builds without the server feature can install a custom adapter.
+    Starting without an adapter returns an error instead of panicking at construction.
+    Server-only stream dependencies are now optional.
+  - The CloudLLM MCP client delegates to cloudllm_mcp and refuses redirects.
+    Configure the final relay URL directly. CloudLLM retains its 16 MiB cap.
+  - Missing usage clears the previous report. Preserve provider token totals
+    and return an error on empty chat choices.
+  - Upgrade the public MentisDB re-export to 0.12.2. Align direct MentisDB
+    dependencies or import cloudllm::mentisdb. Service config and vector
+    sidecar struct literals now require constructors. Rust 1.90+ required.
+  - Refresh dependencies including serde_json 1.0.157 in both crates.
+
 0.16.4 DEC/13/2026
   - feat: fal.ai image provider (`ImageGenerationProvider::Fal`, `clients::fal::FalClient`,
     provider string "fal"). Calls a model's synchronous endpoint (`https://fal.run/<model id>`,

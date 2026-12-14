@@ -15,7 +15,7 @@ multi-protocol tool support, and multi-agent orchestration. It provides:
   hash-chained persistence, graph-based context resolution, and tamper-evident integrity verification, with a git-like skills registry repository.
 * **Context Strategies**: Pluggable strategies for handling context window exhaustion — Trim,
   SelfCompression (LLM writes its own save file), and NoveltyAware (entropy-based trigger),
-* **Image Generation**: Unified image generation across OpenAI (DALL-E), Grok, and Google Gemini with the
+* **Image Generation**: Unified image generation across OpenAI, Grok, Google Gemini, OpenRouter, and fal.ai with the
   simplified `register_image_generation_tool()` helper,
 * **Server Deployment**: Easy standalone MCP server creation via [`MCPServerBuilder`](https://docs.rs/cloudllm/latest/cloudllm/mcp_server/struct.MCPServerBuilder.html)
   with HTTP, authentication, and IP filtering,
@@ -78,10 +78,17 @@ Add CloudLLM to your project:
 
 ```toml
 [dependencies]
-cloudllm = "0.16.4"
+cloudllm = "0.17.0"
 ```
 
-The crate targets `tokio` 1.x and Rust 1.70+.
+Use Tokio 1.x and current stable Rust. MentisDB 0.12.2 requires Rust 1.90 or newer.
+
+### Upgrading from 0.16
+
+- Add match arms for new provider `Model` variants or handle future variants with a wildcard.
+- Use `cloudllm::mentisdb` or update a direct MentisDB dependency to the compatible 0.12 line. Older copies define distinct Rust types.
+- Set the MCP tool relay URL to its final destination. The CloudLLM adapter now rejects HTTP redirects and retains its 16 MiB response limit.
+- Register every tool name that clients should discover. The MCP server lists names that route to the protocol advertising them.
 
 ---
 
@@ -135,7 +142,7 @@ use cloudllm::clients::claude::{ClaudeClient, Model};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = Arc::new(ClaudeClient::new_with_model_enum(
-        &std::env::var("ANTHROPIC_KEY")?, Model::ClaudeSonnet46,
+        &std::env::var("ANTHROPIC_KEY")?, Model::ClaudeSonnet55,
     ));
 
     let agent = Agent::new("tutor", "Rust Tutor", client)
@@ -285,7 +292,7 @@ use cloudllm::Agent;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let key = std::env::var("ANTHROPIC_KEY")?;
-    let make_client = || Arc::new(ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet46));
+    let make_client = || Arc::new(ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet55));
 
     let researcher = Agent::new("researcher", "Research Agent", make_client())
         .with_expertise("Scientific literature, data gathering");
@@ -384,7 +391,7 @@ use cloudllm::Agent;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let key = std::env::var("ANTHROPIC_KEY")?;
-    let make_client = || Arc::new(ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet46));
+    let make_client = || Arc::new(ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet55));
 
     let frontend = Agent::new("frontend", "Frontend Dev", make_client())
         .with_expertise("HTML, CSS, Canvas");
@@ -451,9 +458,8 @@ CloudLLM ships wrappers for popular OpenAI-compatible services:
 | GitHub Copilot (models in your Copilot plan) | `cloudllm::clients::github_copilot` | `GitHubDeviceFlow::authorize`, `CopilotTokenProvider::from_github_token`, `CopilotClient::new` |
 
 Providers share the [`ClientWrapper`](https://docs.rs/cloudllm/latest/cloudllm/client_wrapper/trait.ClientWrapper.html)
-contract, so you can swap them without changing downstream code. As of v0.15.6, all five
-providers (OpenAI, Claude, Grok, Gemini, OpenRouter) support **native tool calling** via the
-`tools: Option<Vec<ToolDefinition>>` parameter on `send_message`.
+contract. Pass `Some(&tools)` to `send_message` for native tool calling on supported models.
+The parameter accepts `Option<&[ToolDefinition]>`. Copilot's `list_models()` reports the models available on your plan.
 
 ```rust,no_run
 use cloudllm::ClientWrapper;
@@ -463,12 +469,11 @@ use cloudllm::client_wrapper::{Message, Role};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = std::env::var("ANTHROPIC_KEY")?;
-    let claude = ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet4);
+    let claude = ClaudeClient::new_with_model_enum(&key, Model::ClaudeSonnet55);
 
     let response = claude
         .send_message(
             &[Message { role: Role::User, content: "Summarise rice fermentation.".into(), tool_calls: vec![] }],
-            None,
             None,
         )
         .await?;
@@ -1886,7 +1891,9 @@ For more examples, see the `examples/` directory and run `cargo doc --open` for 
 
 ## Image Generation
 
-CloudLLM provides unified image generation across OpenAI, Grok, and Google Gemini. The new `register_image_generation_tool()` helper dramatically simplifies adding image generation capabilities to agents.
+Use `register_image_generation_tool()` to give agents access to OpenAI, Grok, Google Gemini, OpenRouter, or fal.ai.
+`ImageGenerationProvider::Fal` uses `FAL_KEY` and defaults to `fal-ai/flux-2/klein/4b`.
+To keep using Z-Image Turbo, pass `fal-ai/z-image/turbo` to `new_image_generation_client_with_model`.
 
 ### Quick Start: Image Generation Tool
 
@@ -1939,9 +1946,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Provider | Model | Supported Ratios |
 |----------|-------|------------------|
-| OpenAI (DALL-E 3) | `gpt-image-1.5` | 1:1, 16:9, 4:3, 3:2, 9:16, 3:4, 2:3 |
+| OpenAI | `gpt-image-2` | 1:1, 16:9, 4:3, 3:2, 9:16, 3:4, 2:3 |
 | Grok Imagine | `grok-imagine-image` | 1:1, 16:9, 4:3, 3:2, 9:16, 3:4, 2:3, and more |
 | Google Gemini | `gemini-2.5-flash-image` | 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9 |
+| fal.ai | `fal-ai/flux-2/klein/4b` | Named presets and custom sizes |
 
 ### Using Different Providers
 
