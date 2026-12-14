@@ -5,8 +5,10 @@ use crate::protocol::{ToolError, ToolMetadata, ToolProtocol, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::time::Instant;
 
 /// Default cap on a response body read by [`McpClientProtocol`]: 10 MiB.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
@@ -52,13 +54,19 @@ async fn read_json_capped(
     Ok(serde_json::from_slice(&body)?)
 }
 
+#[derive(Default)]
+struct Discovery {
+    result: OnceCell<(Instant, Vec<ToolMetadata>)>,
+    announced: AtomicBool,
+    expired: bool,
+}
+
 /// HTTP client adapter for MCP-compatible tool servers.
 pub struct McpClientProtocol {
     endpoint: String,
     client: reqwest::Client,
-    tools_cache: Arc<RwLock<Option<Vec<ToolMetadata>>>>,
+    tools_cache: Mutex<Arc<Discovery>>,
     cache_ttl_secs: u64,
-    last_cache_refresh: Arc<RwLock<Option<std::time::Instant>>>,
     event_handler: Option<Arc<dyn McpEventHandler>>,
     max_response_bytes: usize,
 }
@@ -69,9 +77,8 @@ impl McpClientProtocol {
         Self {
             endpoint,
             client: build_http_client(30),
-            tools_cache: Arc::new(RwLock::new(None)),
+            tools_cache: Mutex::default(),
             cache_ttl_secs: 300,
-            last_cache_refresh: Arc::new(RwLock::new(None)),
             event_handler: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
@@ -91,7 +98,7 @@ impl McpClientProtocol {
         self
     }
 
-    /// Override the metadata cache TTL.
+    /// Override the metadata cache TTL in seconds. Zero disables reuse.
     pub fn with_cache_ttl(mut self, ttl_secs: u64) -> Self {
         self.cache_ttl_secs = ttl_secs;
         self
@@ -103,15 +110,7 @@ impl McpClientProtocol {
         self
     }
 
-    async fn should_refresh_cache(&self) -> bool {
-        let last_refresh = self.last_cache_refresh.read().await;
-        match *last_refresh {
-            None => true,
-            Some(instant) => instant.elapsed().as_secs() > self.cache_ttl_secs,
-        }
-    }
-
-    async fn refresh_cache(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn fetch_tools(&self) -> Result<Vec<ToolMetadata>, Box<dyn Error + Send + Sync>> {
         let response = self
             .client
             .post(format!("{}/tools/list", self.endpoint))
@@ -126,40 +125,107 @@ impl McpClientProtocol {
             ))));
         }
 
-        let body = read_json_capped(response, self.max_response_bytes).await?;
-        let tools: Vec<ToolMetadata> =
-            if let Some(arr) = body.get("tools").and_then(|v| v.as_array()) {
-                serde_json::from_value(serde_json::Value::Array(arr.clone())).map_err(|e| {
-                    Box::new(ToolError::ProtocolError(format!(
-                        "Failed to deserialize tool list from MCP server: {}",
-                        e
-                    ))) as Box<dyn Error + Send + Sync>
-                })?
-            } else {
-                serde_json::from_value(body).map_err(|e| {
-                    Box::new(ToolError::ProtocolError(format!(
-                        "Failed to deserialize tool list from MCP server: {}",
-                        e
-                    ))) as Box<dyn Error + Send + Sync>
-                })?
-            };
+        let mut body = read_json_capped(response, self.max_response_bytes).await?;
+        let tools = match body.get_mut("tools") {
+            Some(value) => value.take(),
+            None => body,
+        };
+        serde_json::from_value(tools).map_err(|e| {
+            Box::new(ToolError::ProtocolError(format!(
+                "Failed to deserialize tool list from MCP server: {e}"
+            ))) as Box<dyn Error + Send + Sync>
+        })
+    }
 
-        let tool_count = tools.len();
-        let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+    async fn discover(
+        &self,
+        force: bool,
+    ) -> Result<Vec<ToolMetadata>, Box<dyn Error + Send + Sync>> {
+        let discovery = {
+            let mut cache = self.tools_cache.lock().await;
+            let ttl = std::time::Duration::from_secs(self.cache_ttl_secs);
+            let expired = cache
+                .result
+                .get()
+                .is_some_and(|(at, _)| at.elapsed() >= ttl);
+            if force || expired || ttl.is_zero() {
+                *cache = Arc::new(Discovery {
+                    expired: expired && !force,
+                    ..Discovery::default()
+                });
+            }
+            Arc::clone(&cache)
+        };
 
-        *self.tools_cache.write().await = Some(tools);
-        *self.last_cache_refresh.write().await = Some(std::time::Instant::now());
-
-        if let Some(ref eh) = self.event_handler {
-            eh.on_mcp_event(&McpEvent::ToolsDiscovered {
-                endpoint: self.endpoint.clone(),
-                tool_count,
-                tool_names,
+        // Share one fetch per generation. Cancellation leaves the cell available
+        // for another caller to initialize. Neither I/O nor observers hold the lock.
+        let mut fetched_here = false;
+        let result = discovery
+            .result
+            .get_or_try_init(|| async {
+                fetched_here = true;
+                self.fetch_tools()
+                    .await
+                    .map(|tools| (Instant::now(), tools))
             })
             .await;
+        if let Some(eh) = &self.event_handler {
+            if fetched_here && discovery.expired {
+                eh.on_mcp_event(&McpEvent::CacheExpired {
+                    endpoint: self.endpoint.clone(),
+                })
+                .await;
+            }
+            let (_, tools) = result?;
+            if fetched_here {
+                eh.on_mcp_event(&McpEvent::ToolsDiscovered {
+                    endpoint: self.endpoint.clone(),
+                    tool_count: tools.len(),
+                    tool_names: tools.iter().map(|t| t.name.clone()).collect(),
+                })
+                .await;
+                discovery.announced.store(true, Ordering::Release);
+            } else if discovery.announced.load(Ordering::Acquire) {
+                // Readers during the discovery callback share its result, including
+                // reentrant observers. Only subsequent reads count as cache hits.
+                eh.on_mcp_event(&McpEvent::CacheHit {
+                    endpoint: self.endpoint.clone(),
+                    tool_count: tools.len(),
+                })
+                .await;
+            }
+            return Ok(tools.clone());
         }
+        result.map(|(_, tools)| tools.clone())
+    }
 
-        Ok(())
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        parameters: JsonValue,
+    ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
+        let resp = self
+            .client
+            .post(format!("{}/tools/execute", self.endpoint))
+            .json(&serde_json::json!({"tool": tool_name, "parameters": parameters}))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Box::new(ToolError::ExecutionFailed(format!(
+                "MCP server returned status: {}",
+                resp.status()
+            ))));
+        }
+        let mut body = read_json_capped(resp, self.max_response_bytes).await?;
+        let result = match body.get_mut("result") {
+            Some(value) => value.take(),
+            None => body,
+        };
+        serde_json::from_value(result).map_err(|e| {
+            Box::new(ToolError::ProtocolError(format!(
+                "Failed to deserialize tool result from MCP server: {e}"
+            ))) as Box<dyn Error + Send + Sync>
+        })
     }
 }
 
@@ -181,109 +247,31 @@ impl ToolProtocol for McpClientProtocol {
 
         let call_start = std::time::Instant::now();
 
-        let response = self
-            .client
-            .post(format!("{}/tools/execute", self.endpoint))
-            .json(&serde_json::json!({
-                "tool": tool_name,
-                "parameters": parameters
-            }))
-            .send()
-            .await;
-
-        match response {
-            Err(e) => {
-                let duration_ms = call_start.elapsed().as_millis() as u64;
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::ToolError {
-                        source: self.endpoint.clone(),
-                        tool_name: tool_name.to_string(),
-                        error: e.to_string(),
-                        duration_ms,
-                    })
-                    .await;
-                }
-                Err(Box::new(e))
-            }
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    let duration_ms = call_start.elapsed().as_millis() as u64;
-                    let err_msg = format!("MCP server returned status: {}", resp.status());
-                    if let Some(ref eh) = self.event_handler {
-                        eh.on_mcp_event(&McpEvent::ToolError {
-                            source: self.endpoint.clone(),
-                            tool_name: tool_name.to_string(),
-                            error: err_msg.clone(),
-                            duration_ms,
-                        })
-                        .await;
-                    }
-                    return Err(Box::new(ToolError::ExecutionFailed(err_msg)));
-                }
-
-                let body = read_json_capped(resp, self.max_response_bytes).await?;
-                let result: ToolResult = if let Some(r) = body.get("result") {
-                    serde_json::from_value(r.clone()).map_err(|e| {
-                        Box::new(ToolError::ProtocolError(format!(
-                            "Failed to deserialize tool result from MCP server: {}",
-                            e
-                        ))) as Box<dyn Error + Send + Sync>
-                    })?
-                } else {
-                    serde_json::from_value(body).map_err(|e| {
-                        Box::new(ToolError::ProtocolError(format!(
-                            "Failed to deserialize tool result from MCP server: {}",
-                            e
-                        ))) as Box<dyn Error + Send + Sync>
-                    })?
-                };
-
-                let duration_ms = call_start.elapsed().as_millis() as u64;
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::RemoteToolCallCompleted {
-                        endpoint: self.endpoint.clone(),
-                        tool_name: tool_name.to_string(),
-                        success: result.success,
-                        error: result.error.clone(),
-                        duration_ms,
-                    })
-                    .await;
-                }
-
-                Ok(result)
-            }
+        let result = self.call_tool(tool_name, parameters).await;
+        if let Some(eh) = &self.event_handler {
+            let duration_ms = call_start.elapsed().as_millis() as u64;
+            let event = match &result {
+                Ok(value) => McpEvent::RemoteToolCallCompleted {
+                    endpoint: self.endpoint.clone(),
+                    tool_name: tool_name.to_owned(),
+                    success: value.success,
+                    error: value.error.clone(),
+                    duration_ms,
+                },
+                Err(error) => McpEvent::ToolError {
+                    source: self.endpoint.clone(),
+                    tool_name: tool_name.to_owned(),
+                    error: error.to_string(),
+                    duration_ms,
+                },
+            };
+            eh.on_mcp_event(&event).await;
         }
+        result
     }
 
     async fn list_tools(&self) -> Result<Vec<ToolMetadata>, Box<dyn Error + Send + Sync>> {
-        if self.should_refresh_cache().await {
-            let had_cache = self.last_cache_refresh.read().await.is_some();
-            if had_cache {
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::CacheExpired {
-                        endpoint: self.endpoint.clone(),
-                    })
-                    .await;
-                }
-            }
-            self.refresh_cache().await?;
-        } else if let Some(ref eh) = self.event_handler {
-            let cache = self.tools_cache.read().await;
-            let count = cache.as_ref().map_or(0, |t| t.len());
-            drop(cache);
-            eh.on_mcp_event(&McpEvent::CacheHit {
-                endpoint: self.endpoint.clone(),
-                tool_count: count,
-            })
-            .await;
-        }
-
-        let cache = self.tools_cache.read().await;
-        cache.as_ref().cloned().ok_or_else(|| {
-            Box::new(ToolError::ProtocolError(
-                "Tools cache not initialized".to_string(),
-            )) as Box<dyn Error + Send + Sync>
-        })
+        self.discover(false).await
     }
 
     async fn get_tool_metadata(
@@ -304,13 +292,7 @@ impl ToolProtocol for McpClientProtocol {
     }
 
     async fn initialize(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.refresh_cache().await?;
-
-        let tool_count = {
-            let cache = self.tools_cache.read().await;
-            cache.as_ref().map_or(0, |t| t.len())
-        };
-
+        let tool_count = self.discover(true).await?.len();
         if let Some(ref eh) = self.event_handler {
             eh.on_mcp_event(&McpEvent::ConnectionInitialized {
                 endpoint: self.endpoint.clone(),
@@ -329,8 +311,7 @@ impl ToolProtocol for McpClientProtocol {
             })
             .await;
         }
-        *self.tools_cache.write().await = None;
-        *self.last_cache_refresh.write().await = None;
+        *self.tools_cache.get_mut() = Arc::default();
         Ok(())
     }
 }
