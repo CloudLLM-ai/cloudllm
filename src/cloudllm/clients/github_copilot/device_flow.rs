@@ -466,12 +466,12 @@ async fn post_form(
         .send()
         .await?;
     let status = response.status();
-    let text = response.text().await?;
+    let text = super::read_json_text(response).await?;
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(body) if status.is_success() => Ok(body),
         Ok(body) if matches!(status.as_u16(), 400 | 401) && body.get("error").is_some() => Ok(body),
         Err(error) if status.is_success() => Err(CopilotAuthError::InvalidResponse(format!(
-            "not JSON ({error}): {text}"
+            "not JSON ({error})"
         ))),
         _ => Err(CopilotAuthError::http_status(status.as_u16(), &text)),
     }

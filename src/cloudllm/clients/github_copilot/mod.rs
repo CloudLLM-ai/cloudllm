@@ -57,3 +57,24 @@ pub use session_token::{
     CopilotIdentity, CopilotSessionToken, CopilotTokenProvider, COPILOT_DEFAULT_API_BASE_URL,
     DEFAULT_REFRESH_MARGIN, GITHUB_API_DEFAULT_BASE_URL,
 };
+
+/// Token exchanges and the model catalog return small JSON documents.
+/// Preserve transport errors separately from invalid provider responses.
+async fn read_json_text(response: reqwest::Response) -> Result<String, CopilotAuthError> {
+    use crate::clients::common::{read_body_text, BodyReadError, MAX_ERROR_BODY_BYTES};
+    let status = response.status();
+    let limit = if status.is_success() {
+        4 * 1024 * 1024
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
+    read_body_text(response, limit)
+        .await
+        .map_err(|error| match error {
+            BodyReadError::Transport(err) => err.into(),
+            BodyReadError::TooLarge { .. } if !status.is_success() => {
+                CopilotAuthError::http_status(status.as_u16(), "<truncated>")
+            }
+            BodyReadError::TooLarge { .. } => CopilotAuthError::InvalidResponse(error.to_string()),
+        })
+}

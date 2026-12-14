@@ -485,3 +485,37 @@ async fn list_models_reads_the_catalogue() {
     assert!(models[0].supports_tool_calls());
     assert!(server.requests()[0].head.starts_with("get /models "));
 }
+
+async fn oversized_catalogue_error(status: u16) -> CopilotAuthError {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        socket
+            .write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let provider = Arc::new(CopilotTokenProvider::with_static_token("test", &base));
+    let err = CopilotClient::new(provider, "test")
+        .list_models()
+        .await
+        .unwrap_err();
+    peer.await.unwrap();
+    err
+}
+
+#[tokio::test]
+async fn oversized_model_catalogue_is_rejected_before_parsing() {
+    assert!(
+        matches!(oversized_catalogue_error(200).await, CopilotAuthError::InvalidResponse(message) if message.contains("exceeds"))
+    );
+}
+
+#[tokio::test]
+async fn oversized_error_preserves_status() {
+    assert!(
+        matches!(oversized_catalogue_error(503).await, CopilotAuthError::HttpStatus {status: 503, body} if body == "<truncated>")
+    );
+}

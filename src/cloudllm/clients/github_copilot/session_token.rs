@@ -420,7 +420,7 @@ impl CopilotTokenProvider {
         );
         let response = request.send().await?;
         let status = response.status();
-        let text = response.text().await?;
+        let text = super::read_json_text(response).await?;
         match status.as_u16() {
             200..=299 => parse_session_token(&text),
             401 | 403 | 404 => Err(CopilotAuthError::copilot_not_available(

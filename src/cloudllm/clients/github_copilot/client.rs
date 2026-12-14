@@ -354,7 +354,7 @@ pub async fn list_models(
     );
     let response = request.send().await?;
     let status = response.status();
-    let text = response.text().await?;
+    let text = super::read_json_text(response).await?;
     if !status.is_success() {
         return Err(CopilotAuthError::http_status(status.as_u16(), &text));
     }
