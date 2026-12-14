@@ -530,7 +530,7 @@ pub fn chunk_from_completion_json(value: &serde_json::Value) -> Option<MessageCh
 }
 
 fn chunks_from_completion_json(value: &serde_json::Value) -> Vec<MessageChunk> {
-    let usage = value.get("usage").and_then(parse_usage);
+    let usage = value.get("usage").and_then(super::common::parse_usage);
 
     let choice = value.get("choices").and_then(|c| c.get(0));
     let delta = choice
@@ -656,34 +656,6 @@ fn format_sse_error(err: &serde_json::Value) -> String {
 
 fn json_str(v: Option<&serde_json::Value>) -> Option<&str> {
     v.and_then(|x| x.as_str()).filter(|s| !s.is_empty())
-}
-
-fn parse_usage(v: &serde_json::Value) -> Option<TokenUsage> {
-    let input = v
-        .get("prompt_tokens")
-        .or_else(|| v.get("input_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0) as usize;
-    let output = v
-        .get("completion_tokens")
-        .or_else(|| v.get("output_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0) as usize;
-    if input == 0 && output == 0 {
-        if let Some(total) = v.get("total_tokens").and_then(|x| x.as_u64()) {
-            return Some(TokenUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                total_tokens: total as usize,
-            });
-        }
-        return None;
-    }
-    Some(TokenUsage {
-        input_tokens: input,
-        output_tokens: output,
-        total_tokens: input + output,
-    })
 }
 
 /// Accumulates streamed chunks into a single assistant [`Message`].

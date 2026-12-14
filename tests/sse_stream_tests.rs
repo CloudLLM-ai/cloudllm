@@ -304,3 +304,13 @@ fn test_sse_parser_buffered_len_tracks_tail_and_event_data() {
     assert_eq!(parser.push(b"\n"), vec!["abc"]);
     assert_eq!(parser.buffered_len(), 0);
 }
+
+#[test]
+fn preserves_explicit_provider_total_when_components_differ() {
+    let data = r#"{"choices":[],"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":15}}"#;
+    let usage = parse_sse_data(data).unwrap().unwrap().usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (5, 7, 15)
+    );
+}

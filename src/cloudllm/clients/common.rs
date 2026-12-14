@@ -307,7 +307,12 @@ pub async fn send_and_track(
             *usage_slot.lock().await = Some(usage);
 
             // Return the assistant’s content
-            Ok(response.choices[0].message.content.clone())
+            response
+                .choices
+                .into_iter()
+                .next()
+                .map(|choice| choice.message.content)
+                .ok_or_else(|| "chat completion returned no choices".into())
         }
         Err(err) => {
             // Log the model + URL path on top of the underlying openai-rust2
@@ -645,23 +650,6 @@ pub async fn send_with_native_tools_and_headers(
     let parsed: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
 
-    // Store token usage
-    if let Some(usage_obj) = parsed.get("usage") {
-        let input = usage_obj
-            .get("prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        let output = usage_obj
-            .get("completion_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        *usage_slot.lock().await = Some(TokenUsage {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: input + output,
-        });
-    }
-
     // Extract message from choices[0].message
     let choice_msg = parsed
         .get("choices")
@@ -700,6 +688,8 @@ pub async fn send_with_native_tools_and_headers(
         })
         .unwrap_or_default();
 
+    *usage_slot.lock().await = parsed.get("usage").and_then(parse_usage);
+
     Ok(Message {
         role: Role::Assistant,
         content,
@@ -730,4 +720,27 @@ pub fn chunks_to_stream(
             .map(|r| r.map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })),
     );
     Box::pin(stream)
+}
+
+/// Parse optional usage consistently across streaming and blocking clients.
+pub(super) fn parse_usage(v: &serde_json::Value) -> Option<TokenUsage> {
+    let input = v
+        .get("prompt_tokens")
+        .or_else(|| v.get("input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as usize;
+    let output = v
+        .get("completion_tokens")
+        .or_else(|| v.get("output_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as usize;
+    let total = v.get("total_tokens").and_then(|x| x.as_u64());
+    if input == 0 && output == 0 && total.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total.map_or_else(|| input.saturating_add(output), |n| n as usize),
+    })
 }

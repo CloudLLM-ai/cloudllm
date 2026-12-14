@@ -840,22 +840,7 @@ async fn send_message_with_reasoning(
 
     let response: serde_json::Value = serde_json::from_str(&text)?;
     let content = extract_openrouter_content(&response)?;
-    if let Some(usage) = response.get("usage") {
-        *client.token_usage.lock().await = Some(TokenUsage {
-            input_tokens: usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            output_tokens: usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            total_tokens: usage
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-        });
-    }
+    *client.token_usage.lock().await = response.get("usage").and_then(super::common::parse_usage);
     Ok(Message {
         role: Role::Assistant,
         content: std::sync::Arc::from(content.as_str()),

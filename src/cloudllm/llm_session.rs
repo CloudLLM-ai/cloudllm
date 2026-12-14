@@ -266,10 +266,10 @@ impl LLMSession {
         usage: Option<client_wrapper::TokenUsage>,
     ) {
         self.push_history_message(message);
+        if let Some(slot) = self.client.usage_slot() {
+            *slot.lock().await = usage.clone();
+        }
         if let Some(usage) = usage {
-            if let Some(slot) = self.client.usage_slot() {
-                *slot.lock().await = Some(usage.clone());
-            }
             self.total_input_tokens = self.total_input_tokens.saturating_add(usage.input_tokens);
             self.total_output_tokens = self.total_output_tokens.saturating_add(usage.output_tokens);
             self.total_token_count = self.total_token_count.saturating_add(usage.total_tokens);

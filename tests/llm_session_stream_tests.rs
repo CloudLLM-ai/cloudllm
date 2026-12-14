@@ -153,4 +153,18 @@ async fn commit_streamed_reply_writes_usage_slot() {
     assert_eq!(usage.total_tokens, 14);
     assert_eq!(session.token_usage().total_tokens, 14);
     assert_eq!(session.get_conversation_history().len(), 2);
+
+    // A usage-less reply must not re-report the previous turn.
+    session
+        .commit_streamed_reply(
+            Message {
+                role: Role::Assistant,
+                content: Arc::from("another reply"),
+                tool_calls: vec![],
+            },
+            None,
+        )
+        .await;
+    assert!(session.last_token_usage().await.is_none());
+    assert_eq!(session.token_usage().total_tokens, 14);
 }
