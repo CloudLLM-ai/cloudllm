@@ -436,20 +436,24 @@ impl HttpClient {
         let domain = extract_domain(url)
             .ok_or_else(|| HttpClientError::new("Could not extract domain from URL"))?;
 
+        self.check_domain_policy(&domain)?;
+        check_ssrf_blocked(&domain).await
+    }
+
+    // Reject disallowed names before starting DNS or HTTP work.
+    fn check_domain_policy(&self, domain: &str) -> Result<(), HttpClientError> {
         // Check blocklist first
-        if self.denied_domains.contains(&domain) {
+        if self.denied_domains.iter().any(|name| name == domain) {
             return Err(HttpClientError::new(format!(
                 "Domain '{}' is blocked",
                 domain
             )));
         }
 
-        // Hard-coded SSRF deny-list — checked before any allowlist decisions.
-        // Resolves the hostname to IP(s) via spawn_blocking to avoid stalling the executor.
-        check_ssrf_blocked(&domain).await?;
-
         // Check allowlist if it exists
-        if !self.allowed_domains.is_empty() && !self.allowed_domains.contains(&domain) {
+        if !self.allowed_domains.is_empty()
+            && !self.allowed_domains.iter().any(|name| name == domain)
+        {
             return Err(HttpClientError::new(format!(
                 "Domain '{}' is not allowed",
                 domain
@@ -860,4 +864,36 @@ fn base64_encode(input: &str) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn allowed_urls_extract_the_expected_host_without_network_io() {
+        let mut client = HttpClient::new();
+        client
+            .allow_domain("api.example.com")
+            .allow_domain("example.com");
+        for (url, expected) in [
+            ("https://api.example.com/test", "api.example.com"),
+            ("https://api.example.com:8080/data", "api.example.com"),
+            ("http://example.com/data", "example.com"),
+            ("https://example.com/api/v1/users", "example.com"),
+        ] {
+            let host = extract_domain(url).unwrap();
+            assert_eq!(host, expected);
+            client.check_domain_policy(&host).unwrap();
+        }
+        assert!(client.check_domain_policy("other.example.com").is_err());
+    }
+
+    #[test]
+    fn empty_allowlist_still_respects_denied_names() {
+        let mut client = HttpClient::new();
+        client.deny_domain("blocked.example.com");
+        client.check_domain_policy("any.example.com").unwrap();
+        assert!(client.check_domain_policy("blocked.example.com").is_err());
+    }
 }

@@ -79,18 +79,6 @@ async fn test_max_response_size_configuration() {
 }
 
 #[tokio::test]
-async fn test_domain_allowlist() {
-    let mut client = HttpClient::new();
-    client.allow_domain("api.example.com");
-    client.allow_domain("api.partner.com");
-
-    // Allowed domains should pass domain check
-    // Result depends on network availability
-    let _ = client.get("https://api.example.com/test").await;
-    // Just verify no domain error was thrown before network operation
-}
-
-#[tokio::test]
 async fn test_domain_blocklist() {
     let mut client = HttpClient::new();
     client.deny_domain("malicious.com");
@@ -104,42 +92,6 @@ async fn test_domain_blocklist() {
 }
 
 #[tokio::test]
-async fn test_domain_extraction_https() {
-    let mut client = HttpClient::new();
-    client.allow_domain("api.example.com");
-
-    // Should accept HTTPS URLs with allowed domain
-    let _ = client.get("https://api.example.com/path/to/resource").await;
-}
-
-#[tokio::test]
-async fn test_domain_extraction_http() {
-    let mut client = HttpClient::new();
-    client.allow_domain("example.com");
-
-    // Should accept HTTP URLs with allowed domain
-    let _ = client.get("http://example.com/data").await;
-}
-
-#[tokio::test]
-async fn test_domain_extraction_with_port() {
-    let mut client = HttpClient::new();
-    client.allow_domain("api.example.com");
-
-    // Should extract domain correctly even with port
-    let _ = client.get("https://api.example.com:8080/data").await;
-}
-
-#[tokio::test]
-async fn test_domain_extraction_with_path() {
-    let mut client = HttpClient::new();
-    client.allow_domain("example.com");
-
-    // Should extract domain correctly with path
-    let _ = client.get("https://example.com/api/v1/users").await;
-}
-
-#[tokio::test]
 async fn test_blocklist_takes_precedence() {
     let mut client = HttpClient::new();
     client.allow_domain("evil.com"); // Add to allowlist
@@ -147,15 +99,6 @@ async fn test_blocklist_takes_precedence() {
 
     // Blocklist should take precedence
     assert_domain_rejected(client.get("https://evil.com/data").await);
-}
-
-#[tokio::test]
-async fn test_empty_allowlist_allows_all() {
-    let client = HttpClient::new();
-    // No domains in allowlist, so all should be checked only against blocklist
-
-    let _ = client.get("https://any-domain.com/data").await;
-    // No domain error should be thrown (request may fail due to connection)
 }
 
 #[tokio::test]
@@ -290,20 +233,6 @@ async fn test_builder_pattern_chainable() {
         .with_timeout(std::time::Duration::from_secs(10));
 
     // Verify chainable builder pattern works
-}
-
-#[tokio::test]
-async fn test_multiple_domains_allowlist() {
-    let mut client = HttpClient::new();
-    client.allow_domain("api1.com");
-    client.allow_domain("api2.com");
-    client.allow_domain("api3.com");
-
-    // All three should be allowed
-    // (will fail with connection errors, not domain errors)
-    let _ = client.get("https://api1.com/data").await;
-    let _ = client.get("https://api2.com/data").await;
-    let _ = client.get("https://api3.com/data").await;
 }
 
 #[tokio::test]
