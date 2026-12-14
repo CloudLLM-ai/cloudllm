@@ -35,7 +35,8 @@ clippy: ## Run clippy across the workspace and fail on warnings
 
 # Run tests
 test: ## Run tests using cargo test --release
-	${CARGO_CMD} test --release --workspace
+	${CARGO_CMD} test --release --workspace --all-features
+	${CARGO_CMD} test --release -p cloudllm_mcp --no-default-features
 
 # Generate documentation
 doc: ## Generate project documentation using cargo doc --release
