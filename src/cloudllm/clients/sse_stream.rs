@@ -321,28 +321,38 @@ pub fn open_chat_completions_stream(
             }
         };
 
-        let (tx, rx) = mpsc::unbounded_channel::<Result<MessageChunk, String>>();
+        // Backpressure the HTTP reader when a consumer is slower than the provider.
+        let (tx, rx) = mpsc::channel::<Result<MessageChunk, String>>(STREAM_QUEUE_CAPACITY);
         tokio::spawn(async move {
             let mut byte_stream = resp.bytes_stream();
             let mut parser = SseParser::new();
-            while let Some(item) = byte_stream.next().await {
+            loop {
+                let item = tokio::select! {
+                    _ = tx.closed() => return,
+                    next = byte_stream.next() => match next {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 match item {
                     Ok(bytes) => {
                         for data in parser.push(&bytes) {
-                            if !dispatch_sse_data(&tx, &data) {
+                            if !dispatch_sse_data(&tx, &data).await {
                                 return;
                             }
                         }
                         if parser.buffered_len() > MAX_SSE_BUFFERED_BYTES {
-                            let _ = tx.send(Err(format!(
-                                "stream aborted: SSE event exceeds {} bytes",
-                                MAX_SSE_BUFFERED_BYTES
-                            )));
+                            let _ = tx
+                                .send(Err(format!(
+                                    "stream aborted: SSE event exceeds {} bytes",
+                                    MAX_SSE_BUFFERED_BYTES
+                                )))
+                                .await;
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(format!("stream body error: {}", e)));
+                        let _ = tx.send(Err(format!("stream body error: {}", e))).await;
                         return;
                     }
                 }
@@ -351,7 +361,7 @@ pub fn open_chat_completions_stream(
             // after the last `data:` event. Flush the leftover event so we do
             // not drop the final token / [DONE].
             for data in parser.finish() {
-                if !dispatch_sse_data(&tx, &data) {
+                if !dispatch_sse_data(&tx, &data).await {
                     return;
                 }
             }
@@ -381,8 +391,7 @@ pub struct SseParser {
     pending: Vec<u8>,
     /// Prefix of `pending` already known to contain no `\n`.
     scanned: usize,
-    data_lines: Vec<String>,
-    data_bytes: usize,
+    data: Option<String>,
 }
 
 impl SseParser {
@@ -394,7 +403,7 @@ impl SseParser {
     /// Bytes currently buffered: the unterminated tail plus the `data:` lines
     /// of the event being assembled. Compare with [`MAX_SSE_BUFFERED_BYTES`].
     pub fn buffered_len(&self) -> usize {
-        self.pending.len() + self.data_bytes
+        self.pending.len() + self.data.as_ref().map_or(0, String::len)
     }
 
     /// Feed the next TCP/HTTP body fragment and return completed SSE `data` payloads.
@@ -447,19 +456,19 @@ impl SseParser {
         if let Some(rest) = line.strip_prefix("data:") {
             // SSE spec: strip at most one leading U+0020 after `data:`.
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            self.data_bytes += rest.len();
-            self.data_lines.push(rest.to_string());
+            // Count separators too, including consecutive empty data lines.
+            if let Some(data) = &mut self.data {
+                data.push('\n');
+                data.push_str(rest);
+            } else {
+                self.data = Some(rest.to_owned());
+            }
         }
         None
     }
 
     fn take_event_data(&mut self) -> Option<String> {
-        self.data_bytes = 0;
-        if self.data_lines.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.data_lines).join("\n"))
-        }
+        self.data.take()
     }
 }
 
@@ -473,21 +482,32 @@ pub fn heartbeat_interval() -> tokio::time::Interval {
     ticker
 }
 
-fn dispatch_sse_data(tx: &mpsc::UnboundedSender<Result<MessageChunk, String>>, data: &str) -> bool {
+const STREAM_QUEUE_CAPACITY: usize = 64;
+
+async fn dispatch_sse_data(tx: &mpsc::Sender<Result<MessageChunk, String>>, data: &str) -> bool {
+    if data.len() > MAX_SSE_BUFFERED_BYTES {
+        let _ = tx
+            .send(Err(format!(
+                "stream aborted: SSE event exceeds {} bytes",
+                MAX_SSE_BUFFERED_BYTES
+            )))
+            .await;
+        return false;
+    }
     if data.trim() == "[DONE]" {
         return false;
     }
     match parse_sse_event(data) {
         Ok(chunks) => {
             for chunk in chunks {
-                if tx.send(Ok(chunk)).is_err() {
+                if tx.send(Ok(chunk)).await.is_err() {
                     return false;
                 }
             }
             true
         }
         Err(e) => {
-            let _ = tx.send(Err(e));
+            let _ = tx.send(Err(e)).await;
             false
         }
     }
@@ -730,7 +750,7 @@ impl StreamAccumulator {
 }
 
 struct MpscChunkStream {
-    rx: mpsc::UnboundedReceiver<Result<MessageChunk, String>>,
+    rx: mpsc::Receiver<Result<MessageChunk, String>>,
 }
 
 impl futures_util::Stream for MpscChunkStream {
@@ -745,5 +765,26 @@ impl futures_util::Stream for MpscChunkStream {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_consumer_blocks_chunk_65_until_one_slot_opens() {
+        let (tx, mut rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
+        let event = r#"{"choices":[{"delta":{"content":"x"}}]}"#;
+        for _ in 0..64 {
+            assert!(dispatch_sse_data(&tx, event).await);
+        }
+        let next = dispatch_sse_data(&tx, event);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        rx.recv().await.unwrap().unwrap();
+        assert!(next.await);
+        drop(rx);
+        assert!(!dispatch_sse_data(&tx, event).await);
     }
 }

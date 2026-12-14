@@ -306,6 +306,39 @@ fn test_sse_parser_buffered_len_tracks_tail_and_event_data() {
 }
 
 #[test]
+fn multiline_events_count_separators_even_for_empty_data() {
+    let mut parser = SseParser::new();
+    assert!(parser.push(b"data:\ndata:\ndata: x\n").is_empty());
+    assert_eq!(parser.buffered_len(), 3);
+    assert_eq!(parser.push(b"\n"), vec!["\n\nx"]);
+    assert_eq!(parser.buffered_len(), 0);
+}
+
+#[tokio::test]
+async fn dropping_idle_stream_closes_the_provider_connection() {
+    use cloudllm::clients::sse_stream::open_chat_completions_stream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        while socket.read(&mut buf).await.unwrap_or(0) != 0 {}
+    });
+    let stream = open_chat_completions_stream(&url, "test", "model", &[], None, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(3), peer)
+        .await
+        .expect("HTTP reader stayed alive after stream drop")
+        .unwrap();
+}
+
+#[test]
 fn preserves_explicit_provider_total_when_components_differ() {
     let data = r#"{"choices":[],"usage":{"input_tokens":5,"output_tokens":7,"total_tokens":15}}"#;
     let usage = parse_sse_data(data).unwrap().unwrap().usage.unwrap();
