@@ -1,6 +1,6 @@
 //! CloudLLM convenience wrapper around the shared `mcp::MCPServerBuilder`.
 
-use crate::cloudllm::event::{EventHandler, McpEvent};
+use crate::cloudllm::event::{EventHandler, EventHandlerAdapter};
 use crate::cloudllm::mcp_http_adapter::{HttpServerAdapter, HttpServerInstance};
 use crate::cloudllm::tool_protocol::ToolProtocol;
 use crate::cloudllm::tool_protocols::{BashProtocol, MemoryProtocol};
@@ -9,17 +9,6 @@ use mcp::MCPServerBuilder as InnerBuilder;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
-
-struct EventHandlerAdapter {
-    inner: Arc<dyn EventHandler>,
-}
-
-#[async_trait::async_trait]
-impl mcp::McpEventHandler for EventHandlerAdapter {
-    async fn on_mcp_event(&self, event: &McpEvent) {
-        self.inner.on_mcp_event(event).await;
-    }
-}
 
 /// Builder for creating MCP servers with CloudLLM-specific convenience methods.
 pub struct MCPServerBuilder {

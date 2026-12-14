@@ -864,3 +864,14 @@ pub trait EventHandler: Send + Sync {
     /// behaviour, connection lifecycle, and authentication events at the MCP layer.
     async fn on_mcp_event(&self, _event: &McpEvent) {}
 }
+
+pub(crate) struct EventHandlerAdapter {
+    pub(crate) inner: std::sync::Arc<dyn EventHandler>,
+}
+
+#[async_trait::async_trait]
+impl mcp::McpEventHandler for EventHandlerAdapter {
+    async fn on_mcp_event(&self, event: &McpEvent) {
+        self.inner.on_mcp_event(event).await;
+    }
+}

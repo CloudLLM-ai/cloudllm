@@ -33,7 +33,7 @@
 //! registry.add_protocol("mcp", Arc::new(McpClientProtocol::new(url))).await?;
 //! ```
 
-use crate::cloudllm::event::{EventHandler, McpEvent};
+use crate::cloudllm::event::{EventHandler, EventHandlerAdapter};
 pub use crate::cloudllm::mentisdb_memory::MentisDbMemoryProtocol;
 use crate::cloudllm::tool_protocol::{
     ToolError, ToolMetadata, ToolParameter, ToolParameterType, ToolProtocol, ToolResult,
@@ -215,115 +215,43 @@ impl ToolProtocol for CustomToolProtocol {
 /// # };
 /// ```
 pub struct McpClientProtocol {
-    endpoint: String,
-    client: reqwest::Client,
-    tools_cache: Arc<RwLock<Option<Vec<ToolMetadata>>>>,
-    cache_ttl_secs: u64,
-    last_cache_refresh: Arc<RwLock<Option<std::time::Instant>>>,
-    event_handler: Option<Arc<dyn EventHandler>>,
+    inner: mcp::McpClientProtocol,
 }
 
 impl McpClientProtocol {
-    /// Create an adapter that fetches tool metadata and executes calls against a MCP HTTP relay.
+    /// Connect to a legacy HTTP tool relay. As in the standalone MCP crate,
+    /// redirects are refused. CloudLLM keeps its 16 MiB response limit.
     pub fn new(endpoint: String) -> Self {
         Self {
-            endpoint,
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .expect("Failed to build HTTP client"),
-            tools_cache: Arc::new(RwLock::new(None)),
-            cache_ttl_secs: 300, // 5 minutes
-            last_cache_refresh: Arc::new(RwLock::new(None)),
-            event_handler: None,
+            inner: mcp::McpClientProtocol::new(endpoint)
+                .with_max_response_bytes(MAX_TOOL_RESPONSE_BYTES),
         }
     }
 
-    /// Override the default request timeout for subsequent HTTP calls.
+    /// Set the HTTP request timeout in seconds.
     pub fn with_timeout(mut self, timeout_secs: u64) -> Self {
-        self.client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .expect("Failed to build HTTP client");
+        self.inner = self.inner.with_timeout(timeout_secs);
         self
     }
 
-    /// Override the cache TTL (in seconds) for the tool metadata snapshot.
+    /// Set the tool cache lifetime in seconds. Zero disables reuse.
     pub fn with_cache_ttl(mut self, ttl_secs: u64) -> Self {
-        self.cache_ttl_secs = ttl_secs;
+        self.inner = self.inner.with_cache_ttl(ttl_secs);
         self
     }
 
-    /// Attach an event handler to observe MCP client lifecycle events.
-    ///
-    /// When set, the handler will receive [`McpEvent`] variants for connection
-    /// initialization, tool discovery, cache hits/misses, and remote tool calls.
+    /// Set the maximum response body size for discovery and execution.
+    pub fn with_max_response_bytes(mut self, max: usize) -> Self {
+        self.inner = self.inner.with_max_response_bytes(max);
+        self
+    }
+
+    /// Observe discovery, connection and remote tool events through CloudLLM.
     pub fn with_event_handler(mut self, handler: Arc<dyn EventHandler>) -> Self {
-        self.event_handler = Some(handler);
+        self.inner = self
+            .inner
+            .with_event_handler(Arc::new(EventHandlerAdapter { inner: handler }));
         self
-    }
-
-    async fn should_refresh_cache(&self) -> bool {
-        let last_refresh = self.last_cache_refresh.read().await;
-        match *last_refresh {
-            None => true,
-            Some(instant) => instant.elapsed().as_secs() > self.cache_ttl_secs,
-        }
-    }
-
-    async fn refresh_cache(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let response = self
-            .client
-            .post(format!("{}/tools/list", self.endpoint))
-            .json(&serde_json::json!({}))
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(Box::new(ToolError::ProtocolError(format!(
-                "MCP server returned status: {}",
-                response.status()
-            ))));
-        }
-
-        let body: serde_json::Value = read_json_capped(response).await?;
-        // The server wraps tools in {"tools": [...]}
-        // Propagate deserialization errors rather than silently replacing the cache with an
-        // empty list — a compromised MCP server sending malformed JSON would otherwise
-        // disable all remote tools without any visible error.
-        let tools: Vec<ToolMetadata> =
-            if let Some(arr) = body.get("tools").and_then(|v| v.as_array()) {
-                serde_json::from_value(serde_json::Value::Array(arr.clone())).map_err(|e| {
-                    Box::new(ToolError::ProtocolError(format!(
-                        "Failed to deserialize tool list from MCP server: {}",
-                        e
-                    ))) as Box<dyn Error + Send + Sync>
-                })?
-            } else {
-                serde_json::from_value(body).map_err(|e| {
-                    Box::new(ToolError::ProtocolError(format!(
-                        "Failed to deserialize tool list from MCP server: {}",
-                        e
-                    ))) as Box<dyn Error + Send + Sync>
-                })?
-            };
-
-        let tool_count = tools.len();
-        let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-
-        *self.tools_cache.write().await = Some(tools);
-        *self.last_cache_refresh.write().await = Some(std::time::Instant::now());
-
-        if let Some(ref eh) = self.event_handler {
-            eh.on_mcp_event(&McpEvent::ToolsDiscovered {
-                endpoint: self.endpoint.clone(),
-                tool_count,
-                tool_names,
-            })
-            .await;
-        }
-
-        Ok(())
     }
 }
 
@@ -334,178 +262,30 @@ impl ToolProtocol for McpClientProtocol {
         tool_name: &str,
         parameters: JsonValue,
     ) -> Result<ToolResult, Box<dyn Error + Send + Sync>> {
-        if let Some(ref eh) = self.event_handler {
-            eh.on_mcp_event(&McpEvent::RemoteToolCallStarted {
-                endpoint: self.endpoint.clone(),
-                tool_name: tool_name.to_string(),
-                parameters: parameters.clone(),
-            })
-            .await;
-        }
-
-        let call_start = std::time::Instant::now();
-
-        let response = self
-            .client
-            .post(format!("{}/tools/execute", self.endpoint))
-            .json(&serde_json::json!({
-                "tool": tool_name,
-                "parameters": parameters
-            }))
-            .send()
-            .await;
-
-        match response {
-            Err(e) => {
-                let duration_ms = call_start.elapsed().as_millis() as u64;
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::ToolError {
-                        source: self.endpoint.clone(),
-                        tool_name: tool_name.to_string(),
-                        error: e.to_string(),
-                        duration_ms,
-                    })
-                    .await;
-                }
-                Err(Box::new(e))
-            }
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    let duration_ms = call_start.elapsed().as_millis() as u64;
-                    let err_msg = format!("MCP server returned status: {}", resp.status());
-                    if let Some(ref eh) = self.event_handler {
-                        eh.on_mcp_event(&McpEvent::ToolError {
-                            source: self.endpoint.clone(),
-                            tool_name: tool_name.to_string(),
-                            error: err_msg.clone(),
-                            duration_ms,
-                        })
-                        .await;
-                    }
-                    return Err(Box::new(ToolError::ExecutionFailed(err_msg)));
-                }
-
-                let body: serde_json::Value = read_json_capped(resp).await?;
-                // Server wraps result in {"result": {...}}
-                // Propagate deserialization errors so the caller receives an actual Err rather
-                // than a ghost-success ToolResult — a compromised server injecting malformed
-                // responses would otherwise appear to the agent as a successful tool call.
-                let result: ToolResult = if let Some(r) = body.get("result") {
-                    serde_json::from_value(r.clone()).map_err(|e| {
-                        Box::new(ToolError::ProtocolError(format!(
-                            "Failed to deserialize tool result from MCP server: {}",
-                            e
-                        ))) as Box<dyn Error + Send + Sync>
-                    })?
-                } else {
-                    serde_json::from_value(body).map_err(|e| {
-                        Box::new(ToolError::ProtocolError(format!(
-                            "Failed to deserialize tool result from MCP server: {}",
-                            e
-                        ))) as Box<dyn Error + Send + Sync>
-                    })?
-                };
-
-                let duration_ms = call_start.elapsed().as_millis() as u64;
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::RemoteToolCallCompleted {
-                        endpoint: self.endpoint.clone(),
-                        tool_name: tool_name.to_string(),
-                        success: result.success,
-                        error: result.error.clone(),
-                        duration_ms,
-                    })
-                    .await;
-                }
-
-                Ok(result)
-            }
-        }
+        self.inner.execute(tool_name, parameters).await
     }
 
     async fn list_tools(&self) -> Result<Vec<ToolMetadata>, Box<dyn Error + Send + Sync>> {
-        if self.should_refresh_cache().await {
-            // If we had a prior cache entry, the TTL expired
-            let had_cache = self.last_cache_refresh.read().await.is_some();
-            if had_cache {
-                if let Some(ref eh) = self.event_handler {
-                    eh.on_mcp_event(&McpEvent::CacheExpired {
-                        endpoint: self.endpoint.clone(),
-                    })
-                    .await;
-                }
-            }
-            self.refresh_cache().await?;
-        } else {
-            // Cache is valid — fire CacheHit
-            if let Some(ref eh) = self.event_handler {
-                let cache = self.tools_cache.read().await;
-                let count = cache.as_ref().map_or(0, |t| t.len());
-                drop(cache);
-                eh.on_mcp_event(&McpEvent::CacheHit {
-                    endpoint: self.endpoint.clone(),
-                    tool_count: count,
-                })
-                .await;
-            }
-        }
-
-        let cache = self.tools_cache.read().await;
-        cache.as_ref().cloned().ok_or_else(|| {
-            Box::new(ToolError::ProtocolError(
-                "Tools cache not initialized".to_string(),
-            )) as Box<dyn Error + Send + Sync>
-        })
+        self.inner.list_tools().await
     }
 
     async fn get_tool_metadata(
         &self,
         tool_name: &str,
     ) -> Result<ToolMetadata, Box<dyn Error + Send + Sync>> {
-        let tools = self.list_tools().await?;
-        tools
-            .into_iter()
-            .find(|t| t.name == tool_name)
-            .ok_or_else(|| {
-                Box::new(ToolError::NotFound(tool_name.to_string())) as Box<dyn Error + Send + Sync>
-            })
+        self.inner.get_tool_metadata(tool_name).await
     }
 
     fn protocol_name(&self) -> &str {
-        "mcp"
+        self.inner.protocol_name()
     }
 
     async fn initialize(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Test connection and load initial tool list
-        self.refresh_cache().await?;
-
-        let tool_count = {
-            let cache = self.tools_cache.read().await;
-            cache.as_ref().map_or(0, |t| t.len())
-        };
-
-        if let Some(ref eh) = self.event_handler {
-            eh.on_mcp_event(&McpEvent::ConnectionInitialized {
-                endpoint: self.endpoint.clone(),
-                tool_count,
-            })
-            .await;
-        }
-
-        Ok(())
+        self.inner.initialize().await
     }
 
     async fn shutdown(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if let Some(ref eh) = self.event_handler {
-            eh.on_mcp_event(&McpEvent::ConnectionClosed {
-                endpoint: self.endpoint.clone(),
-            })
-            .await;
-        }
-        // Clear cache
-        *self.tools_cache.write().await = None;
-        *self.last_cache_refresh.write().await = None;
-        Ok(())
+        self.inner.shutdown().await
     }
 }
 
