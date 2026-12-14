@@ -258,12 +258,21 @@ pub enum Model {
     GPT41Nano,
     /// `gpt-5-codex-mini` – Lower-cost codex model for coding tasks.
     GPT5CodexMini,
+    /// `gpt-6.3-astra`.
+    GPT63Astra,
+    /// `gpt-6.2-sol`.
+    GPT62Sol,
+    /// `gpt-6.1-terra`.
+    GPT61Terra,
 }
 
 /// Convert a [`Model`] variant into the string identifier expected by the REST API.
 #[allow(deprecated)]
 pub fn model_to_string(model: Model) -> String {
     match model {
+        Model::GPT63Astra => "gpt-6.3-astra".to_string(),
+        Model::GPT62Sol => "gpt-6.2-sol".to_string(),
+        Model::GPT61Terra => "gpt-6.1-terra".to_string(),
         Model::GPT6Astra => "gpt-6-astra".to_string(),
         Model::GPT6AstraPro => "gpt-6-astra-pro".to_string(),
         Model::GPT6Sol => "gpt-6-sol".to_string(),

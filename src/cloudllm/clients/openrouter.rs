@@ -108,13 +108,8 @@ use tokio::sync::Mutex;
 /// vanilla OpenAI).
 pub const OPENROUTER_DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Top OpenRouter model identifiers, ordered roughly by weekly token share
-/// (May 2026 snapshot) with [`Model::MinimaxM3`] promoted to the front because
-/// it is the migration target for this crate.
-///
-/// The list is intentionally exhaustive at the top of the market: any model
-/// not represented here can still be used through
-/// [`OpenRouterClient::new_with_model_str`].
+/// Selected OpenRouter model IDs. Use [`OpenRouterClient::new_with_model_str`]
+/// for any other slug in the provider catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
 pub enum Model {
@@ -346,11 +341,71 @@ pub enum Model {
     MetaMuseGlimmer30B,
     /// `bytedance-seed/seed-2.0-code` – ByteDance Seed 2.0 Code (Aug 2026).
     ByteDanceSeed20Code,
+    /// `openai/gpt-6.3-astra`.
+    GPT63Astra,
+    /// `openai/gpt-6.2-sol`.
+    GPT62Sol,
+    /// `openai/gpt-6.1-terra`.
+    GPT61Terra,
+    /// `google/gemini-4-carbon`.
+    Gemini4Carbon,
+    /// `google/gemini-4-neon`.
+    Gemini4Neon,
+    /// `google/gemini-4-hydrogen`.
+    Gemini4Hydrogen,
+    /// `anthropic/claude-fable-5.2`.
+    ClaudeFable52,
+    /// `anthropic/claude-sonnet-5.5`.
+    ClaudeSonnet55,
+    /// `anthropic/claude-haiku-5.5`.
+    ClaudeHaiku55,
+    /// `openai/gpt-6.2-astra`.
+    GPT62Astra,
+    /// `openai/gpt-6.2-astra-pro`.
+    GPT62AstraPro,
+    /// `openai/gpt-6.2-sol-pro`.
+    GPT62SolPro,
+    /// `openai/gpt-6.1-terra-pro`.
+    GPT61TerraPro,
+    /// `openai/gpt-6.1-sol`.
+    GPT61Sol,
+    /// `openai/gpt-6.1-sol-pro`.
+    GPT61SolPro,
+    /// `qwen/qwen4-35b-a3b`.
+    Qwen435BA3B,
+    /// `qwen/qwen4-max`.
+    Qwen4Max,
+    /// `minimax/minimax-m4`.
+    MinimaxM4,
+    /// `z-ai/glm-5.4`.
+    ZAiGlm54,
+    /// `deepseek/deepseek-v4.1-flash-1017`.
+    DeepSeekV41Flash1017,
 }
 
 /// Convert a [`Model`] variant into its OpenRouter `vendor/model` slug.
 pub fn model_to_string(model: Model) -> String {
     match model {
+        Model::GPT63Astra => "openai/gpt-6.3-astra".to_string(),
+        Model::GPT62Sol => "openai/gpt-6.2-sol".to_string(),
+        Model::GPT61Terra => "openai/gpt-6.1-terra".to_string(),
+        Model::Gemini4Carbon => "google/gemini-4-carbon".to_string(),
+        Model::Gemini4Neon => "google/gemini-4-neon".to_string(),
+        Model::Gemini4Hydrogen => "google/gemini-4-hydrogen".to_string(),
+        Model::ClaudeFable52 => "anthropic/claude-fable-5.2".to_string(),
+        Model::ClaudeSonnet55 => "anthropic/claude-sonnet-5.5".to_string(),
+        Model::ClaudeHaiku55 => "anthropic/claude-haiku-5.5".to_string(),
+        Model::GPT62Astra => "openai/gpt-6.2-astra".to_string(),
+        Model::GPT62AstraPro => "openai/gpt-6.2-astra-pro".to_string(),
+        Model::GPT62SolPro => "openai/gpt-6.2-sol-pro".to_string(),
+        Model::GPT61TerraPro => "openai/gpt-6.1-terra-pro".to_string(),
+        Model::GPT61Sol => "openai/gpt-6.1-sol".to_string(),
+        Model::GPT61SolPro => "openai/gpt-6.1-sol-pro".to_string(),
+        Model::Qwen435BA3B => "qwen/qwen4-35b-a3b".to_string(),
+        Model::Qwen4Max => "qwen/qwen4-max".to_string(),
+        Model::MinimaxM4 => "minimax/minimax-m4".to_string(),
+        Model::ZAiGlm54 => "z-ai/glm-5.4".to_string(),
+        Model::DeepSeekV41Flash1017 => "deepseek/deepseek-v4.1-flash-1017".to_string(),
         Model::MinimaxM3 => "minimax/minimax-m3".to_string(),
         Model::TencentHy3Preview => "tencent/hy3-preview".to_string(),
         Model::DeepSeekV4Flash => "deepseek/deepseek-v4-flash-0731".to_string(),

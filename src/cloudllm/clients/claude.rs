@@ -91,12 +91,21 @@ pub enum Model {
     /// `claude-haiku-3-5-haiku-latest` – legacy Haiku iteration.
     #[deprecated(since = "0.15.0", note = "Use ClaudeHaiku45 instead.")]
     ClaudeHaiku35,
+    /// `claude-fable-5-2`.
+    ClaudeFable52,
+    /// `claude-sonnet-5-5`.
+    ClaudeSonnet55,
+    /// `claude-haiku-5-5`.
+    ClaudeHaiku55,
 }
 
 /// Convert a [`Model`] variant into its public string identifier.
 #[allow(deprecated)]
 fn model_to_string(model: Model) -> String {
     match model {
+        Model::ClaudeFable52 => "claude-fable-5-2".to_string(),
+        Model::ClaudeSonnet55 => "claude-sonnet-5-5".to_string(),
+        Model::ClaudeHaiku55 => "claude-haiku-5-5".to_string(),
         Model::ClaudeOpus55 => "claude-opus-5-5".to_string(),
         Model::ClaudeOpus5 => "claude-opus-5".to_string(),
         Model::ClaudeSonnet5 => "claude-sonnet-5".to_string(),

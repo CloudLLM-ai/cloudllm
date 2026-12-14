@@ -303,12 +303,21 @@ pub enum Model {
     /// `veo-2.0-generate-001` – video generation model.
     #[deprecated(since = "0.15.0", note = "Not recommended for chat use.")]
     Veo20Generate001,
+    /// `gemini-4-carbon`.
+    Gemini4Carbon,
+    /// `gemini-4-neon`.
+    Gemini4Neon,
+    /// `gemini-4-hydrogen`.
+    Gemini4Hydrogen,
 }
 
 /// Convert a strongly typed [`Model`] into the string literal expected by the Gemini endpoint.
 #[allow(deprecated)]
 pub fn model_to_string(model: Model) -> String {
     match model {
+        Model::Gemini4Carbon => "gemini-4-carbon".to_string(),
+        Model::Gemini4Neon => "gemini-4-neon".to_string(),
+        Model::Gemini4Hydrogen => "gemini-4-hydrogen".to_string(),
         Model::Gemini38Flash => "gemini-3.8-flash".to_string(),
         Model::Gemini37Flash => "gemini-3.7-flash".to_string(),
         Model::Gemini36Flash => "gemini-3.6-flash".to_string(),

@@ -165,11 +165,17 @@ pub enum Model {
     Grok420MultiAgent0309,
     /// `grok-build-0.1` – Grok build 0.1 model (xai/grok-build-0.1).
     GrokBuild01,
+    /// `grok-4.20-reasoning`.
+    Grok420Reasoning,
+    /// `grok-4.20-reasoning-latest`.
+    Grok420ReasoningLatest,
 }
 
 /// Convert a [`Model`] variant into the identifier expected by the xAI API.
 pub fn model_to_string(model: Model) -> String {
     match model {
+        Model::Grok420Reasoning => "grok-4.20-reasoning".to_string(),
+        Model::Grok420ReasoningLatest => "grok-4.20-reasoning-latest".to_string(),
         Model::Grok2 => "grok-2".to_string(),
         Model::Grok2Latest => "grok-2-latest".to_string(),
         Model::Grok21212 => "grok-2-1212".to_string(),
