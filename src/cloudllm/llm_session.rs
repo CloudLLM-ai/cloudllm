@@ -622,10 +622,13 @@ pub fn estimate_token_count(text: &str) -> usize {
     (text.len() / 4).max(1)
 }
 
-/// Estimate tokens for a [`Message`] by combining role overhead and body length.
+/// Estimate tokens for a [`Message`], including native tool calls on replies with no text.
 pub fn estimate_message_token_count(message: &Message) -> usize {
-    // Assuming the role adds some fixed number of tokens, e.g., 1 token
-    let role_token_count = 1;
-    let content_token_count = estimate_token_count(&message.content);
-    role_token_count + content_token_count
+    let mut tokens = 1 + estimate_token_count(&message.content);
+    for call in &message.tool_calls {
+        tokens += estimate_token_count(&call.id)
+            + estimate_token_count(&call.name)
+            + estimate_token_count(&call.arguments.to_string());
+    }
+    tokens
 }

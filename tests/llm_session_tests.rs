@@ -182,6 +182,37 @@ fn test_estimate_message_token_count() {
 }
 
 #[tokio::test]
+async fn parallel_tool_calls_count_toward_the_history_budget() {
+    let client = Arc::new(MockClient::new("ok".into()));
+    let mut session = LLMSession::new(client.clone(), "system".into(), 64);
+    let ids = ["call_1", "call_2"];
+    let reply = Message {
+        role: Role::Assistant,
+        content: "".into(),
+        tool_calls: ids
+            .iter()
+            .map(|id| client_wrapper::NativeToolCall {
+                id: id.to_string(),
+                name: "search".into(),
+                arguments: serde_json::json!({"query": "x".repeat(128)}),
+            })
+            .collect(),
+    };
+    session.commit_streamed_reply(reply, None).await;
+    assert!(session.estimated_history_tokens() > session.get_max_tokens());
+
+    for id in ids {
+        session.inject_message(Role::Tool { call_id: id.into() }, "done".into());
+    }
+    session
+        .send_message(Role::User, "next".into(), None)
+        .await
+        .unwrap();
+    // Only the system prompt and the new user message fit.
+    assert_eq!(client.get_last_message_count().await, 2);
+}
+
+#[tokio::test]
 async fn test_pre_transmission_trimming() {
     // Create a mock client
     let client = Arc::new(MockClient::new("Response".to_string()));
