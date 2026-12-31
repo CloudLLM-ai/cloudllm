@@ -7,6 +7,7 @@ use cloudllm::tool_protocols::CustomToolProtocol;
 use cloudllm::Agent;
 use mentisdb::{MentisDb, ThoughtType};
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
@@ -368,5 +369,135 @@ async fn mid_stream_error_does_not_double_inject_user() {
         counts,
         vec![1],
         "blocking fallback saw one user message, not two"
+    );
+}
+
+struct CapToolMockClient {
+    requests: Mutex<Vec<Vec<Message>>>,
+}
+
+#[async_trait]
+impl ClientWrapper for CapToolMockClient {
+    async fn send_message(
+        &self,
+        messages: &[Message],
+        _tools: Option<&[ToolDefinition]>,
+    ) -> Result<Message, Box<dyn std::error::Error>> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(messages.to_vec());
+        let call_num = requests.len();
+
+        match call_num {
+            1..=6 => Ok(Message {
+                role: Role::Assistant,
+                content: Arc::from(""),
+                tool_calls: vec![NativeToolCall {
+                    id: format!("call_{}", call_num),
+                    name: "loop_tool".to_string(),
+                    arguments: json!({ "step": call_num }),
+                }],
+            }),
+            7 => Ok(Message {
+                role: Role::Assistant,
+                content: Arc::from("recovered after cap"),
+                tool_calls: vec![],
+            }),
+            n => panic!("unexpected mock call count: {}", n),
+        }
+    }
+
+    fn model_name(&self) -> &str {
+        "mock-cap-tools"
+    }
+
+    fn provider_name(&self) -> &str {
+        "mock"
+    }
+
+    async fn get_last_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn agent_stays_usable_after_the_tool_iteration_cap() {
+    let client = Arc::new(CapToolMockClient {
+        requests: Mutex::new(Vec::new()),
+    });
+    let executions = Arc::new(AtomicUsize::new(0));
+    let executions_for_tool = executions.clone();
+
+    let protocol = Arc::new(CustomToolProtocol::new());
+    protocol
+        .register_tool(
+            ToolMetadata::new("loop_tool", "Returns the step number"),
+            Arc::new(move |params| {
+                executions_for_tool.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolResult::success(json!({ "step": params["step"] })))
+            }),
+        )
+        .await;
+
+    let mut registry = ToolRegistry::new(protocol);
+    registry.discover_tools_from_primary().await.unwrap();
+
+    let mut agent = Agent::new(
+        "agent-cap",
+        "Cap Test Agent",
+        client.clone() as Arc<dyn ClientWrapper>,
+    )
+    .with_tools(registry);
+
+    let first_reply = agent.send("Start tool loop.").await.unwrap();
+    assert!(
+        first_reply
+            .content
+            .contains("[Warning: Maximum tool iterations reached]"),
+        "first reply should carry the cap warning, got: {}",
+        first_reply.content
+    );
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        5,
+        "pending tool call at the iteration cap must not be executed"
+    );
+
+    let second_reply = agent.send("Follow up after cap.").await.unwrap();
+    assert_eq!(second_reply.content, "recovered after cap");
+
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7, "expected exactly 7 LLM requests");
+
+    let request_7 = &requests[6];
+    let mut answered_tool_calls = 0usize;
+    for (idx, msg) in request_7.iter().enumerate() {
+        if matches!(msg.role, Role::Assistant) && !msg.tool_calls.is_empty() {
+            for (offset, tc) in msg.tool_calls.iter().enumerate() {
+                let next_msg = request_7.get(idx + 1 + offset).unwrap_or_else(|| {
+                    panic!(
+                        "missing Role::Tool response directly after assistant tool_call '{}' at index {}",
+                        tc.id, idx
+                    )
+                });
+                match &next_msg.role {
+                    Role::Tool { call_id } => {
+                        assert_eq!(
+                            call_id, &tc.id,
+                            "expected Role::Tool call_id '{}' directly after assistant message at index {}, got '{}'",
+                            tc.id, idx, call_id
+                        );
+                    }
+                    other => panic!(
+                        "expected Role::Tool directly after assistant tool_call '{}' at index {}, got {:?}",
+                        tc.id, idx, other
+                    ),
+                }
+                answered_tool_calls += 1;
+            }
+        }
+    }
+    assert_eq!(
+        answered_tool_calls, 6,
+        "request 7 should include all 6 assistant tool calls answered by Role::Tool messages"
     );
 }

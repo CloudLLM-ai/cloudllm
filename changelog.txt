@@ -1,4 +1,8 @@
 0.17.1 UNRELEASED
+  - fix(agent): answer pending native tool calls with a not-executed
+    `Role::Tool` result when `Agent::send` hits the tool-iteration cap,
+    so subsequent `send()` calls do not leave unanswered tool calls in
+    the session history.
   - fix(session): include native tool calls (id, name, arguments) in
     `estimate_message_token_count` when trimming history (thanks @Atong18, #58).
   - fix(session): always keep the newest message group (latest user message,

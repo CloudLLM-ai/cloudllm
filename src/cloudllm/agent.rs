@@ -1310,6 +1310,17 @@ impl Agent {
                         "{}\n\n[Warning: Maximum tool iterations reached]",
                         current_response
                     );
+                    for tool_call in native_tool_calls {
+                        if let Some(call_id) = tool_call.native_id {
+                            self.session.inject_message(
+                                Role::Tool { call_id },
+                                format!(
+                                    "Tool '{}' was not executed because the maximum tool iteration limit was reached.",
+                                    tool_call.name
+                                ),
+                            );
+                        }
+                    }
                     break;
                 }
 
