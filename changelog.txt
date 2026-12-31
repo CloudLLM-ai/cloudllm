@@ -1,4 +1,5 @@
 0.17.1 UNRELEASED
+  - fix(agent): preserve native tool calls and their token costs in `fork_with_context`.
   - fix(agent): enforce the tool iteration limit within native batches in `send` and `generate_with_tokens`.
   - fix(agent): answer pending native tool calls with a not-executed
     `Role::Tool` result when `Agent::send` hits the tool-iteration cap,

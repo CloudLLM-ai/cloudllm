@@ -541,3 +541,31 @@ async fn check_send_cap(batch_sizes: &'static [usize]) {
         "follow-up should include all 6 assistant tool calls answered by Role::Tool messages"
     );
 }
+
+#[tokio::test]
+async fn fork_with_context_preserves_native_tool_calls() {
+    let (mut agent, client, _) = cap_agent(&[1, 1, 1, 1, 2]).await;
+    agent.send("Start tool loop.").await.unwrap();
+    let mut fork = agent.fork_with_context();
+    fork.send("Follow up on the fork.").await.unwrap();
+
+    let requests = client.requests.lock().unwrap();
+    let mut results = 0;
+    let mut calls = &[][..];
+    for msg in requests.last().unwrap() {
+        match &msg.role {
+            Role::Assistant => calls = &msg.tool_calls,
+            Role::Tool { call_id } => {
+                let call = calls
+                    .iter()
+                    .find(|call| &call.id == call_id)
+                    .unwrap_or_else(|| panic!("orphan tool result on fork: {}", call_id));
+                results += 1;
+                assert_eq!(call.name, "loop_tool");
+                assert_eq!(call.arguments, json!({ "step": results }));
+            }
+            _ => calls = &[],
+        }
+    }
+    assert_eq!(results, 6);
+}

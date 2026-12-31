@@ -1139,7 +1139,11 @@ impl Agent {
 
         // Copy conversation history
         for msg in self.session.get_conversation_history() {
-            session.inject_message(msg.role.clone(), msg.content.to_string());
+            session.inject_message_with_tool_calls(
+                msg.role.clone(),
+                msg.content.to_string(),
+                msg.tool_calls.clone(),
+            );
         }
 
         self.emit_sync(AgentEvent::ForkedWithContext {
