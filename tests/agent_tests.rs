@@ -373,6 +373,7 @@ async fn mid_stream_error_does_not_double_inject_user() {
 }
 
 struct CapToolMockClient {
+    batch_sizes: &'static [usize],
     requests: Mutex<Vec<Vec<Message>>>,
 }
 
@@ -387,22 +388,25 @@ impl ClientWrapper for CapToolMockClient {
         requests.push(messages.to_vec());
         let call_num = requests.len();
 
-        match call_num {
-            1..=6 => Ok(Message {
+        let first = 1 + self.batch_sizes.iter().take(call_num - 1).sum::<usize>();
+        match self.batch_sizes.get(call_num - 1) {
+            Some(&size) => Ok(Message {
                 role: Role::Assistant,
                 content: Arc::from(""),
-                tool_calls: vec![NativeToolCall {
-                    id: format!("call_{}", call_num),
-                    name: "loop_tool".to_string(),
-                    arguments: json!({ "step": call_num }),
-                }],
+                tool_calls: (first..first + size)
+                    .map(|step| NativeToolCall {
+                        id: format!("call_{}", step),
+                        name: "loop_tool".to_string(),
+                        arguments: json!({ "step": step }),
+                    })
+                    .collect(),
             }),
-            7 => Ok(Message {
+            None if call_num == self.batch_sizes.len() + 1 => Ok(Message {
                 role: Role::Assistant,
                 content: Arc::from("recovered after cap"),
                 tool_calls: vec![],
             }),
-            n => panic!("unexpected mock call count: {}", n),
+            None => panic!("unexpected mock call count: {}", call_num),
         }
     }
 
@@ -421,7 +425,33 @@ impl ClientWrapper for CapToolMockClient {
 
 #[tokio::test]
 async fn agent_stays_usable_after_the_tool_iteration_cap() {
+    check_send_cap(&[1; 6]).await;
+}
+
+#[tokio::test]
+async fn send_caps_native_batch_midway() {
+    check_send_cap(&[1, 1, 1, 1, 2]).await;
+}
+
+#[tokio::test]
+async fn generate_with_tokens_caps_native_batch_midway() {
+    let (agent, client, executions) = cap_agent(&[1, 1, 1, 1, 2]).await;
+    let reply = agent
+        .generate_with_tokens("system", "start", &[])
+        .await
+        .unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 5);
+    assert!(reply
+        .content
+        .contains("[Warning: Maximum tool iterations reached]"));
+    assert_eq!(client.requests.lock().unwrap().len(), 5);
+}
+
+async fn cap_agent(
+    batch_sizes: &'static [usize],
+) -> (Agent, Arc<CapToolMockClient>, Arc<AtomicUsize>) {
     let client = Arc::new(CapToolMockClient {
+        batch_sizes,
         requests: Mutex::new(Vec::new()),
     });
     let executions = Arc::new(AtomicUsize::new(0));
@@ -441,14 +471,25 @@ async fn agent_stays_usable_after_the_tool_iteration_cap() {
     let mut registry = ToolRegistry::new(protocol);
     registry.discover_tools_from_primary().await.unwrap();
 
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         "agent-cap",
         "Cap Test Agent",
         client.clone() as Arc<dyn ClientWrapper>,
     )
     .with_tools(registry);
 
+    (agent, client, executions)
+}
+
+async fn check_send_cap(batch_sizes: &'static [usize]) {
+    let (mut agent, client, executions) = cap_agent(batch_sizes).await;
     let first_reply = agent.send("Start tool loop.").await.unwrap();
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        5,
+        "pending tool call at the iteration cap must not be executed"
+    );
+
     assert!(
         first_reply
             .content
@@ -456,24 +497,18 @@ async fn agent_stays_usable_after_the_tool_iteration_cap() {
         "first reply should carry the cap warning, got: {}",
         first_reply.content
     );
-    assert_eq!(
-        executions.load(Ordering::SeqCst),
-        5,
-        "pending tool call at the iteration cap must not be executed"
-    );
-
     let second_reply = agent.send("Follow up after cap.").await.unwrap();
     assert_eq!(second_reply.content, "recovered after cap");
 
     let requests = client.requests.lock().unwrap();
-    assert_eq!(requests.len(), 7, "expected exactly 7 LLM requests");
+    assert_eq!(requests.len(), batch_sizes.len() + 1);
 
-    let request_7 = &requests[6];
+    let follow_up = requests.last().unwrap();
     let mut answered_tool_calls = 0usize;
-    for (idx, msg) in request_7.iter().enumerate() {
+    for (idx, msg) in follow_up.iter().enumerate() {
         if matches!(msg.role, Role::Assistant) && !msg.tool_calls.is_empty() {
             for (offset, tc) in msg.tool_calls.iter().enumerate() {
-                let next_msg = request_7.get(idx + 1 + offset).unwrap_or_else(|| {
+                let next_msg = follow_up.get(idx + 1 + offset).unwrap_or_else(|| {
                     panic!(
                         "missing Role::Tool response directly after assistant tool_call '{}' at index {}",
                         tc.id, idx
@@ -492,12 +527,17 @@ async fn agent_stays_usable_after_the_tool_iteration_cap() {
                         tc.id, idx, other
                     ),
                 }
+                if tc.id == "call_6" {
+                    assert!(next_msg.content.contains(
+                        "was not executed because the maximum tool iteration limit was reached"
+                    ));
+                }
                 answered_tool_calls += 1;
             }
         }
     }
     assert_eq!(
         answered_tool_calls, 6,
-        "request 7 should include all 6 assistant tool calls answered by Role::Tool messages"
+        "follow-up should include all 6 assistant tool calls answered by Role::Tool messages"
     );
 }

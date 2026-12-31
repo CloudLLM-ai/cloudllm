@@ -82,6 +82,13 @@ struct ToolCall {
     native_id: Option<String>,
 }
 
+fn skipped_tool_result(name: &str) -> String {
+    format!(
+        "Tool '{}' was not executed because the maximum tool iteration limit was reached.",
+        name
+    )
+}
+
 /// How to dispatch the next LLM round-trip.
 enum LlmRequest {
     /// Inject a new user (or tool-result-as-user) message, then complete.
@@ -1296,35 +1303,18 @@ impl Agent {
                 .collect();
 
             if !native_tool_calls.is_empty() {
-                if tool_iteration >= max_tool_iterations {
-                    self.emit(AgentEvent::ToolMaxIterationsReached {
-                        agent_id: self.id.clone(),
-                        agent_name: self.name.clone(),
-                    })
-                    .await;
-                    self.emit_planner(PlannerEvent::ToolMaxIterationsReached {
-                        plan_id: self.id.clone(),
-                    })
-                    .await;
-                    current_response = format!(
-                        "{}\n\n[Warning: Maximum tool iterations reached]",
-                        current_response
-                    );
-                    for tool_call in native_tool_calls {
+                let mut skipped_calls = false;
+                for tool_call in native_tool_calls {
+                    if tool_iteration >= max_tool_iterations {
+                        skipped_calls = true;
                         if let Some(call_id) = tool_call.native_id {
                             self.session.inject_message(
                                 Role::Tool { call_id },
-                                format!(
-                                    "Tool '{}' was not executed because the maximum tool iteration limit was reached.",
-                                    tool_call.name
-                                ),
+                                skipped_tool_result(&tool_call.name),
                             );
                         }
+                        continue;
                     }
-                    break;
-                }
-
-                for tool_call in native_tool_calls {
                     tool_iteration += 1;
 
                     let tool_params_snapshot = tool_call.parameters.clone();
@@ -1425,6 +1415,23 @@ impl Agent {
                         self.session
                             .inject_message(Role::Tool { call_id }, tool_result_message);
                     }
+                }
+
+                if skipped_calls {
+                    self.emit(AgentEvent::ToolMaxIterationsReached {
+                        agent_id: self.id.clone(),
+                        agent_name: self.name.clone(),
+                    })
+                    .await;
+                    self.emit_planner(PlannerEvent::ToolMaxIterationsReached {
+                        plan_id: self.id.clone(),
+                    })
+                    .await;
+                    current_response = format!(
+                        "{}\n\n[Warning: Maximum tool iterations reached]",
+                        current_response
+                    );
+                    break;
                 }
 
                 // Send tool result back through session.
@@ -1784,20 +1791,6 @@ impl Agent {
                 .collect();
 
             if !native_tool_calls.is_empty() {
-                if tool_iteration >= max_tool_iterations {
-                    self.emit(AgentEvent::ToolMaxIterationsReached {
-                        agent_id: self.id.clone(),
-                        agent_name: self.name.clone(),
-                    })
-                    .await;
-                    // Max iterations reached, return with warning
-                    final_response = format!(
-                        "{}\n\n[Warning: Maximum tool iterations reached]",
-                        current_response
-                    );
-                    break;
-                }
-
                 // Add assistant's message (with tool_calls for native path) to messages
                 messages.push(Message {
                     role: Role::Assistant,
@@ -1805,7 +1798,19 @@ impl Agent {
                     tool_calls: response.tool_calls.clone(),
                 });
 
+                let mut skipped_calls = false;
                 for tool_call in native_tool_calls {
+                    if tool_iteration >= max_tool_iterations {
+                        skipped_calls = true;
+                        if let Some(call_id) = tool_call.native_id {
+                            messages.push(Message {
+                                role: Role::Tool { call_id },
+                                content: Arc::from(skipped_tool_result(&tool_call.name)),
+                                tool_calls: vec![],
+                            });
+                        }
+                        continue;
+                    }
                     tool_iteration += 1;
 
                     let gwt_params_snapshot = tool_call.parameters.clone();
@@ -1894,6 +1899,20 @@ impl Agent {
                         content: Arc::from(tool_result_message.as_str()),
                         tool_calls: vec![],
                     });
+                }
+
+                if skipped_calls {
+                    self.emit(AgentEvent::ToolMaxIterationsReached {
+                        agent_id: self.id.clone(),
+                        agent_name: self.name.clone(),
+                    })
+                    .await;
+                    // Max iterations reached, return with warning
+                    final_response = format!(
+                        "{}\n\n[Warning: Maximum tool iterations reached]",
+                        current_response
+                    );
+                    break;
                 }
 
                 // Continue loop to get next response
