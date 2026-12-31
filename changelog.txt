@@ -1,15 +1,15 @@
-0.17.1 UNRELEASED
-  - fix(agent): preserve native tool calls and their token costs in `fork_with_context`.
-  - fix(agent): enforce the tool iteration limit within native batches in `send` and `generate_with_tokens`.
-  - fix(agent): answer pending native tool calls with a not-executed
-    `Role::Tool` result when `Agent::send` hits the tool-iteration cap,
-    so subsequent `send()` calls do not leave unanswered tool calls in
-    the session history.
-  - fix(session): include native tool calls (id, name, arguments) in
-    `estimate_message_token_count` when trimming history (thanks @Atong18, #58).
-  - fix(session): always keep the newest message group (latest user message,
-    or assistant tool-call reply with its matching `Role::Tool` results) when
-    trimming history so oversized turns do not drop all history.
+0.17.1 DEC/31/2026
+  cloudllm 0.17.1 (cloudllm_mcp stays at 0.4.3)
+  - Keep the newest message group when trimming session history: a turn
+    larger than max_tokens no longer leaves only the system prompt.
+  - Count native tool calls (id, name, arguments) toward the history
+    budget (thanks @Atong18, #58).
+  - Enforce the tool iteration limit within native batches in `send` and
+    `generate_with_tokens`, so a batch cannot run past the cap.
+  - Answer pending native tool calls with a not-executed `Role::Tool`
+    result when `Agent::send` hits the cap, so the agent stays usable.
+  - Preserve native tool calls and their token costs in
+    `Agent::fork_with_context`, so forks carry no orphan tool results.
 
 0.17.0 DEC/13/2026
   cloudllm 0.17.0 and cloudllm_mcp 0.4.3
