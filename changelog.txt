@@ -1,3 +1,10 @@
+0.17.1 UNRELEASED
+  - fix(session): include native tool calls (id, name, arguments) in
+    `estimate_message_token_count` when trimming history (thanks @Atong18, #58).
+  - fix(session): always keep the newest message group (latest user message,
+    or assistant tool-call reply with its matching `Role::Tool` results) when
+    trimming history so oversized turns do not drop all history.
+
 0.17.0 DEC/13/2026
   cloudllm 0.17.0 and cloudllm_mcp 0.4.3
   - Migration: exhaustive matches on the OpenAI, Claude, Gemini, Grok and

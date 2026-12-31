@@ -517,7 +517,7 @@ impl LLMSession {
             .await?;
 
         // Cheap Arc/Vec shell clone for the caller; content stays shared with history
-        // until/if a post-call trim drops this turn under extreme window pressure.
+        // until a later trim evicts this turn under window pressure.
         let response_to_return = response.clone();
         self.push_history_message(response);
 
@@ -607,6 +607,13 @@ impl LLMSession {
                 }
             }
             _ => {}
+        }
+
+        // Always retain the newest message group so a single oversized turn
+        // (such as a large user message or an assistant tool-call reply with its
+        // matching Role::Tool results) is never dropped completely.
+        if remove_count >= self.conversation_history.len() {
+            return 0;
         }
 
         let removed_tokens: usize = self.cached_token_counts.drain(0..remove_count).sum();
